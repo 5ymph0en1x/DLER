@@ -5,8 +5,8 @@
 VSVersionInfo(
     ffi=FixedFileInfo(
         # Version numbers (Major, Minor, Patch, Build)
-        filevers=(2, 0, 0, 0),
-        prodvers=(2, 0, 0, 0),
+        filevers=(3, 0, 0, 0),
+        prodvers=(3, 0, 0, 0),
         # Bitmask: 0x3F = all flags valid
         mask=0x3f,
         # Flags: 0 = release build
@@ -26,15 +26,15 @@ VSVersionInfo(
                 StringTable(
                     '040904B0',  # Lang: US English, Charset: Unicode
                     [
-                        StringStruct('CompanyName', 'Symphoenix'),
+                        StringStruct('CompanyName', 'DLER contributors'),
                         StringStruct('FileDescription', 'DLER - Ultra-Fast Usenet Downloader'),
-                        StringStruct('FileVersion', '2.0.0.0'),
+                        StringStruct('FileVersion', '3.0.0.0'),
                         StringStruct('InternalName', 'DLER'),
-                        StringStruct('LegalCopyright', '2026 Symphoenix. All rights reserved.'),
+                        StringStruct('LegalCopyright', 'Copyright (c) 2026 DLER contributors'),
                         StringStruct('OriginalFilename', 'DLER.exe'),
                         StringStruct('ProductName', 'DLER'),
-                        StringStruct('ProductVersion', '2.0.0'),
-                        StringStruct('Comments', 'Multiprocess NZB downloader with AVX2 acceleration and automation'),
+                        StringStruct('ProductVersion', '3.0.0'),
+                        StringStruct('Comments', 'Free-threaded NZB downloader for Windows x64'),
                     ]
                 )
             ]

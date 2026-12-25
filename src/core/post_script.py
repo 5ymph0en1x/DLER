@@ -34,6 +34,14 @@ def run_post_script(command: str, context: dict, timeout_s: int = 300) -> Tuple[
     env["DLER_SEGMENTS_TOTAL"] = str(int(context.get("segments_total", 0) or 0))
     env["DLER_CONNECTIONS"] = str(int(context.get("connections", 0) or 0))
     env["DLER_NUM_PROCESSES"] = str(int(context.get("num_processes", 1) or 1))
+    env["DLER_DL_MBPS"] = str(context.get("dl_mbps", 0) or 0)
+    env["DLER_DL_S"] = str(context.get("dl_s", 0) or 0)
+    env["DLER_FINAL_MBPS"] = str(context.get("final_mbps", 0) or 0)
+    env["DLER_FINAL_S"] = str(context.get("final_s", 0) or 0)
+    env["DLER_FINAL_KIND"] = str(context.get("final_kind", "") or "")
+    env["DLER_FINAL_BYTES"] = str(int(context.get("final_bytes", 0) or 0))
+    env["DLER_TOTAL_S"] = str(context.get("total_s", 0) or 0)
+    env["DLER_FREETHREADED"] = "1" if context.get("freethreaded") else "0"
 
     try:
         proc = subprocess.run(

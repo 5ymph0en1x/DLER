@@ -18,23 +18,17 @@ from dataclasses import dataclass
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-try:
-    import TKinterModernThemes as TKMT
-    HAS_TKMT = True
-except ImportError:
-    HAS_TKMT = False
+# The interface draws itself (gui/window.py) and themes its own ttk widgets
+# (gui/ttk_theme.py): the TKinterModernThemes library is no longer used.
+HAS_TKMT = False
+
+from .settings_dialog import SettingsDialog
 
 try:
     from PIL import Image, ImageTk
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
-
-try:
-    from .speed_graph import SpeedGraphWidget
-    HAS_SPEED_GRAPH = True
-except ImportError:
-    HAS_SPEED_GRAPH = False
 
 try:
     from .system_tray import SystemTrayManager, set_autostart, is_autostart_enabled
@@ -56,7 +50,6 @@ except ImportError:
 HAS_ADAPTIVE_EXTRACTOR = False
 try:
     from ..core.adaptive_extractor import ReleaseClassifier, ExtractionStrategy, ReleaseType
-    from ..core.nzb_parser import NZBParser
     HAS_ADAPTIVE_EXTRACTOR = True
 except ImportError as e:
     logging.getLogger(__name__).debug(f"Adaptive extractor not available: {e}")
@@ -64,25 +57,6 @@ except ImportError as e:
 import os
 
 logger = logging.getLogger(__name__)
-
-# Fixed dimensions for consistent layout
-SPEED_PANEL_WIDTH = 200
-SPEED_PANEL_HEIGHT = 150
-PROGRESS_PANEL_HEIGHT = 150
-GRAPH_PANEL_HEIGHT = 95
-STATS_PANEL_HEIGHT = 85
-QUEUE_PANEL_HEIGHT = 120
-
-# Font definitions (consistent throughout)
-FONT_TITLE = ("Segoe UI", 18, "bold")
-FONT_SUBTITLE = ("Segoe UI", 10)
-FONT_SPEED_VALUE = ("Consolas", 38, "bold")
-FONT_SPEED_UNIT = ("Segoe UI", 12)
-FONT_LABEL = ("Segoe UI", 10)
-FONT_VALUE = ("Consolas", 11, "bold")
-FONT_VALUE_SMALL = ("Consolas", 10)
-FONT_SECTION = ("Segoe UI", 9, "bold")
-
 
 def format_size(bytes_val: int, show_zero: bool = True) -> str:
     """Format bytes with adaptive units (fixed width output)."""
@@ -112,6 +86,87 @@ def format_speed(mbps: float) -> tuple[str, str]:
         return f"{mbps / 1024:.2f}", "GB/s"
 
 
+# --------------------------------------------------------------------------- #
+# flux-tendu MP DrainController splice — pure helpers (unit-tested)
+#
+# These two functions hold the only non-trivial logic of the MP drain splice in
+# tkinter_app's _download_thread. They are pulled OUT of the closure (which
+# needs a real NNTP download to run) so they can be unit-tested in isolation
+# against the real DrainController — exactly the pattern test_router_splice.py
+# uses for the single-process Router splice.
+# --------------------------------------------------------------------------- #
+
+def drain_completed_to_indices(completed_snapshot) -> tuple[set, dict]:
+    """Map the mp_engine ``completed`` channel snapshot to the DrainController's
+    ``poll`` inputs.
+
+    The child processes populate a ``multiprocessing.Manager().dict()`` with
+    ``{global_nzb_file_index: str(final_on_disk_path)}`` the moment a file is
+    written+closed+renamed (the tag invariant). The DrainController wants
+    ``(completed_indices: set[int], index_to_path: dict[int, Path])``.
+
+    Pure, total, and defensive: any malformed entry (non-int key, empty/None
+    path) is skipped silently so a stray channel value can never raise into the
+    drain thread.
+
+    Args:
+        completed_snapshot: a plain ``dict`` snapshot of the Manager dict
+            (caller passes ``dict(completed)`` so we never iterate a live proxy).
+
+    Returns:
+        ``(indices, index_to_path)`` — ``indices`` is ``set(index_to_path)``.
+    """
+    index_to_path: dict = {}
+    for raw_idx, raw_path in (completed_snapshot or {}).items():
+        try:
+            idx = int(raw_idx)
+        except (TypeError, ValueError):
+            continue
+        if not raw_path:
+            continue
+        try:
+            index_to_path[idx] = Path(raw_path)
+        except (TypeError, ValueError):
+            continue
+    return set(index_to_path), index_to_path
+
+
+def drain_finalize_decision(drain_result, base_should_skip, base_path):
+    """Map a :class:`DrainResult` to the post-download extraction routing,
+    preserving the existing decision when the drain did not own the output.
+
+    Mirrors the single-process Router's ``_finalize_decision`` contract
+    (test_router_splice.py) but for the MP drain:
+
+      - drain engaged AND ok  -> SKIP the post-download extraction; the inner
+        file is already in ``drain_result`` 's extract dir (caller supplies
+        it via ``engaged_path``-less return — see below).
+      - otherwise              -> the EXISTING decision (StreamingExtractor's
+        ``base_should_skip`` / ``base_path``) is returned UNCHANGED, so an MP
+        download where the drain disengaged or aborted runs the post-download
+        extractor exactly as today (zero regression).
+
+    The drain NEVER deletes a downloaded volume, so on the not-ok path the proven
+    UnRAR/7z extractor re-runs from the complete (PAR2-repaired) set.
+
+    Args:
+        drain_result: a ``DrainResult`` (``.engaged``, ``.ok``) or ``None``.
+        base_should_skip: the existing ``should_skip_extraction`` value computed
+            from the StreamingExtractor stats.
+        base_path: the existing streaming path (``Path`` or ``None``).
+
+    Returns:
+        ``(should_skip_extraction: bool, drain_owned: bool)`` — ``drain_owned``
+        is True only when the drain produced the final output (caller then sets
+        ``streaming_path = dc.extract_dir``). When False the caller keeps
+        ``base_should_skip`` / ``base_path`` verbatim.
+    """
+    if drain_result is not None and getattr(drain_result, "engaged", False) \
+            and getattr(drain_result, "ok", False):
+        return True, True
+    return base_should_skip, False
+
+
 @dataclass
 class DownloadState:
     """Current download state for UI updates."""
@@ -131,6 +186,18 @@ class DownloadState:
     is_downloading: bool = False
     is_post_processing: bool = False
     status_message: str = "Ready"
+
+
+class _WidgetShim:
+    """Stands in for a widget of the former interface that the orchestration
+    still configures (``.config(state=...)``, ``.update_speed(...)``): every
+    call is accepted and ignored."""
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+    def __bool__(self):
+        return True
 
 
 class DLERApp:
@@ -153,33 +220,41 @@ class DLERApp:
         self._last_pp_result = None
         self._stop_requested = False        # user pressed STOP — abort all stages
         self._mp_stop_event = None          # multiprocessing Event to stop MP child procs
+        self._mp_pause_event = None         # multiprocessing Event: set = workers paused
         self._active_processor = None       # currently-running PostProcessor (for STOP)
+        self._work_thread = None            # thread of the release in progress (download + post-processing)
+        # Precise timing for the recap card (monotonic seconds).
+        self._dl_start_ts = 0.0          # download kickoff
+        self._dl_last_inc_ts = 0.0       # wall-clock of the last progress-byte increase
+        self._dl_last_bytes = 0
+        self._final_kind = ""            # relocation / fluxtendu (extraction comes from pp)
+        self._final_bytes = 0
+        self._final_s = 0.0
+        self._drain_engaged_ts = 0.0     # when the flux-tendu drain first engaged
 
         self._setup_ui()
         self._load_config()
+        self._purge_download_temp("startup")
         self._start_watch_folder()
+        self._start_ingest_api()
         self._setup_system_tray()
         # Setup drag-and-drop AFTER system tray (they conflict - windnd vs pystray)
         self._setup_drag_and_drop()
 
     def _setup_ui(self) -> None:
         """Setup the high-end interface with fixed dimensions."""
-        if HAS_TKMT:
-            self._root = TKMT.ThemedTKinterFrame(
-                "DLER",
-                theme="park",
-                mode="dark",
-                usecommandlineargs=False,
-                useconfigfile=False
-            )
-            self._master = self._root.master
-        else:
-            self._root = tk.Tk()
-            self._root.title("DLER")
-            self._master = self._root
-
-        self._master.geometry("720x710")
-        self._master.resizable(False, False)
+        from . import winchrome
+        winchrome.declare_dpi_aware()            # before the first window: sharp at 125 % / 150 %
+        self._root = tk.Tk()
+        from .. import __version__
+        self._root.title(f"DLER v{__version__}")
+        self._master = self._root
+        # Display scaling of Windows: every measure of the interface goes through it.
+        self._ui_scale = winchrome.ui_scale(self._master)
+        k = self._ui_scale
+        self._master.geometry(f"{round(760 * k)}x{round(860 * k)}")
+        self._master.minsize(round(760 * k), round(640 * k))
+        self._master.resizable(False, True)
 
         # Set window icon (taskbar icon)
         self._set_window_icon()
@@ -187,25 +262,281 @@ class DLERApp:
         # Handle window close button (X)
         self._master.protocol("WM_DELETE_WINDOW", self._on_window_close)
 
-        # Main container
-        main_container = ttk.Frame(self._master, padding=20)
-        main_container.pack(fill="both", expand=True)
-
-        # Fixed grid weights
-        main_container.columnconfigure(0, weight=0, minsize=SPEED_PANEL_WIDTH)
-        main_container.columnconfigure(1, weight=1)
-        main_container.rowconfigure(4, weight=1)  # Queue panel expands
-
-        self._create_header(main_container)
-        self._create_speed_panel(main_container)
-        self._create_progress_panel(main_container)
-        self._create_speed_graph_panel(main_container)  # NEW: Speed graph
-        self._create_stats_panel(main_container)
-        self._create_queue_panel(main_container)
-        self._create_action_bar(main_container)
+        # The window is drawn by gui/window.py from a model (gui/feed.py);
+        # the former ttk panels (_create_*) are no longer built.
+        self._build_view()
 
         # Start UI update loop
         self._schedule_update()
+
+    # ------------------------------------------------------------------
+    # Interface: model -> scene -> window
+    # ------------------------------------------------------------------
+    def _build_view(self) -> None:
+        """Create the window and everything the orchestration still refers to."""
+        from .feed import ReleaseFeed
+        from .history import HistoryStore
+        from .window import Window
+
+        self._feed = ReleaseFeed()
+        self._history = HistoryStore(getattr(self, "_history_path", None)
+                                     or Path.home() / ".dler" / "history.json")
+        self._panel = ""                 # "" | "journal" | "history"
+        self._card_id = ""               # history entry opened by the user
+        self._last_entry_id = ""         # release that just ended (its card stays until the next add)
+        self._journal_last = ("", "", "info")
+        self._batch_pos = 0
+        self._last_view_refresh = 0.0
+        self._last_theme_check = 0.0
+        self._last_disk_check = 0.0
+        self._disk_cache = {}
+        from .nzb_info import SizeCache
+        self._nzb_sizes = SizeCache()        # sizes of the queued NZBs, worked out off this thread
+
+        # The orchestration still sets these; nothing displays them any more.
+        m_ = self._master
+        self._speed_var = tk.StringVar(master=m_, value="0.0")
+        self._speed_unit_var = tk.StringVar(master=m_, value="MB/s")
+        self._progress_var = tk.DoubleVar(master=m_, value=0.0)
+        self._percent_var = tk.StringVar(master=m_, value="  0.0%")
+        self._file_var = tk.StringVar(master=m_, value="")
+        self._eta_var = tk.StringVar(master=m_, value="")
+        self._size_var = tk.StringVar(master=m_, value="")
+        self._segments_var = tk.StringVar(master=m_, value="")
+        self._conn_var = tk.StringVar(master=m_, value="")
+        self._queues_var = tk.StringVar(master=m_, value="")
+        self._queue_info_var = tk.StringVar(master=m_, value="Ready")
+        self._total_var = tk.StringVar(master=m_, value="")
+        self._pause_btn = _WidgetShim()
+        self._stop_btn = _WidgetShim()
+        self._add_btn = _WidgetShim()
+        self._settings_btn = _WidgetShim()
+        self._speed_graph = _WidgetShim()
+        self._queue_listbox = None
+
+        self._view = Window(self._master, self._build_view_state, self._on_view_action,
+                            scale=getattr(self, "_ui_scale", 1.0))
+        self._nzb_sizes._on_ready = lambda: self._master.after(0, self._view.refresh)
+        self._view.refresh()
+
+    def _apply_ui_settings(self) -> None:
+        """Theme and language from the configuration (safe to call any time)."""
+        view = getattr(self, "_view", None)
+        if view is None:
+            return
+        try:
+            from . import theme as _theme, i18n as _i18n
+            ui = self._config.ui if self._config else None
+            setting = _theme.theme_setting(ui) if ui is not None else "dark"
+            resolved = _theme.resolve_theme(setting, _theme.windows_prefers_dark())
+            view.set_theme(resolved)
+            if getattr(self, "_titlebar_mode", "") != resolved:
+                from . import winchrome            # the title bar follows the theme
+                if winchrome.dark_titlebar(self._master, resolved == "dark"):
+                    self._titlebar_mode = resolved
+            lang = _i18n.resolve_language(getattr(ui, "language", "auto"), _i18n.system_language())
+            if lang != view.tr.lang:
+                view.set_language(lang)
+            tray = getattr(self, "_system_tray", None)
+            if tray is not None and getattr(self, "_tray_lang", "") != view.tr.lang:
+                self._tray_lang = view.tr.lang      # the tray menu speaks the same language
+                tray.set_labels(view.tr.t("tray.show"), view.tr.t("tray.pause"),
+                                view.tr.t("tray.resume"), view.tr.t("tray.quit"))
+        except Exception as e:
+            logger.debug(f"[VIEW] settings not applied: {e}")
+
+    def _free_space(self, path) -> int:
+        """Free bytes on the disk of ``path`` (-1 unknown), cached 5 s."""
+        import shutil, time as _t
+        key = str(path or "")
+        if not key:
+            return -1
+        hit = self._disk_cache.get(key)
+        now = _t.monotonic()
+        if hit and now - hit[0] < 5.0:
+            return hit[1]
+        try:
+            free = int(shutil.disk_usage(key).free)
+        except Exception:
+            free = -1
+        self._disk_cache[key] = (now, free)
+        return free
+
+    def _ready_rows(self) -> list:
+        from .scene import ReadyRow
+        cfg, tr = self._config, self._view.tr
+        rows = []
+        if cfg is None:
+            return rows
+        if cfg.server.host:
+            rows.append(ReadyRow("ui.ready.server", True,
+                                 tr.t("ui.ready.server_ok", n=tr.count(cfg.server.connections))))
+        else:
+            rows.append(ReadyRow("ui.ready.server", False, tr.t("ui.ready.server_missing")))
+        for key, path in (("ui.ready.scratch", cfg.download.output_dir),
+                          ("ui.ready.dest", cfg.postprocess.extract_dir)):
+            free = self._free_space(path) if path and Path(path).is_dir() else -1
+            if free >= 0:
+                rows.append(ReadyRow(key, True, tr.t("ui.ready.path_free", path=str(path), size=tr.size(free))))
+            else:
+                rows.append(ReadyRow(key, False, tr.t("ui.ready.path_missing", path=str(path or "—"))))
+        return rows
+
+    def _shown_entry(self):
+        """The history entry whose card is on screen, if any."""
+        wanted = self._card_id or (self._last_entry_id if not self._feed.active else "")
+        if not wanted:
+            return None
+        return next((e for e in self._history.entries() if e.id == wanted), None)
+
+    def _build_view_state(self):
+        """Everything the window shows right now (called by the window)."""
+        import datetime as _dt
+        from . import model as _m, theme as _theme
+        from .scene import ViewState
+        cfg, feed = self._config, self._feed
+        entries = self._history.entries()
+        vs = ViewState()
+        vs.recents = entries[:60] if self._panel == "history" else entries[:8]
+        vs.unseen_failures = [e for e in entries if e.outcome == "failed" and not e.seen]
+        today = _dt.date.today().isoformat()
+        vs.done_today = sum(1 for e in entries
+                            if e.ended_at.startswith(today) and e.outcome in ("done", "repaired"))
+        vs.queue = [(p.stem, self._nzb_sizes.get(p)) for p in list(self._download_queue)]
+        if cfg is not None:
+            vs.watch_active = bool(getattr(cfg.watchfolder, "enabled", False))
+            vs.watch_folder = str(getattr(cfg.watchfolder, "folder", "") or "")
+            vs.theme_setting = _theme.theme_setting(cfg.ui)
+        vs.panel = self._panel
+        vs.journal_last = self._journal_last
+        running = feed.active
+        snap = feed.snapshot() if running else None
+        card = next((e for e in entries if e.id == self._card_id), None) if self._card_id else None
+        last = None
+        if not running and not self._download_queue and self._last_entry_id:
+            last = next((e for e in entries if e.id == self._last_entry_id), None)
+        if card is not None:
+            vs.screen, vs.ended, vs.running = "ended", card, running
+        elif running and snap is not None:
+            vs.screen, vs.release = "running", snap
+            vs.chart_recv, vs.chart_dest = feed.chart()
+            vs.paused = bool(snap.paused)
+            vs.can_pause = snap.receive.status == _m.ACTIVE and self._turbo_engine is not None
+            vs.can_stop = not self._stop_requested
+            vs.dest_rate_hint = getattr(self, "_dest_rate_hint", None)
+        elif last is not None:
+            vs.screen, vs.ended = "ended", last
+        else:
+            vs.screen, vs.ready = "idle", self._ready_rows()
+        return vs
+
+    def _sync_feed(self) -> None:
+        """Carry the reception figures the orchestration keeps into the model."""
+        feed = self._feed
+        if not feed.active:
+            return
+        import time as _t
+        st, cfg, eng = self._state, self._config, self._turbo_engine
+        agg = getattr(self, "_mp_last_agg", None) or {}
+        mib = 1024 * 1024
+        if agg:
+            missing = agg.get("missing", 0)
+            ram_used, ram_budget = agg.get("spool_ram_mb", 0) * mib, agg.get("spool_budget_mb", 0) * mib
+            conns = agg.get("connections", st.connections_active)
+        else:
+            missing = getattr(getattr(eng, "_stats", None), "missing", 0) if eng is not None else 0
+            ram_used, ram_budget = eng.spool_usage() if eng is not None and hasattr(eng, "spool_usage") else (0, 0)
+            conns = st.connections_active
+        feed.set_total(st.total_bytes, st.nzb_segments_total or st.segments_total,
+                       final_estimate=getattr(self, "_payload_estimate", 0))
+        feed.receive(self._dl_last_bytes, articles_done=st.segments_done, connections=conns,
+                     connections_max=(cfg.server.connections if cfg else st.connections_total),
+                     raw_queue=st.queue_raw, write_queue=st.queue_write, missing=missing,
+                     ram_used=ram_used, ram_budget=ram_budget)
+        feed.paused(bool(getattr(self, "_is_paused", False)))
+        now = _t.monotonic()
+        if cfg is not None and now - self._last_disk_check >= 5.0:
+            self._last_disk_check = now
+            feed.disks(self._free_space(cfg.download.output_dir), self._free_space(cfg.postprocess.extract_dir))
+
+    def _finish_release(self, outcome: str, failure=None, files: int = 0, dest: str = "",
+                        size: int = 0, message: str = "") -> None:
+        """Record the end of the current release (once) and remember its card."""
+        try:
+            entry = self._feed.finish(outcome, failure=failure, files_count=files, dest_path=dest,
+                                      size_bytes=size, message=message)
+            if entry is None:
+                return
+            self._history.add(entry)
+            self._last_entry_id = entry.id
+        except Exception as e:
+            logger.debug(f"[VIEW] release not recorded: {e}")
+
+    def _on_view_action(self, action: str) -> None:
+        """A control of the window was activated."""
+        entry = self._shown_entry()
+        if action in ("add", "drop"):
+            self._add_nzb()
+        elif action == "pause":
+            self._toggle_pause()
+        elif action == "stop":
+            self._stop_download()
+        elif action.startswith("settings"):
+            self._show_settings()
+        elif action.startswith("theme."):
+            name = action.split(".", 1)[1]
+            if self._config is not None and name in ("light", "dark", "auto"):
+                self._config.ui.theme = name
+                self._config.ui.dark_mode = name != "light"      # older builds only know this one
+                try:
+                    from ..utils.config import save_config
+                    save_config(self._config)
+                except Exception as e:
+                    logger.warning(f"[VIEW] theme not saved: {e}")
+                self._apply_ui_settings()
+        elif action == "journal":
+            self._panel = "" if self._panel else "journal"
+        elif action == "see_journal":
+            self._panel = "journal"
+        elif action == "history":
+            self._panel = "history"
+        elif action == "back_running":
+            self._card_id = ""
+        elif action.startswith("recent."):
+            self._card_id, self._panel = action.split(".", 1)[1], ""
+            opened = next((e for e in self._history.entries() if e.id == self._card_id), None)
+            if opened is not None and opened.outcome == "failed" and not opened.seen:
+                self._history.update(opened.id, seen=True)
+        elif entry is None:
+            return
+        elif action == "open_dest":
+            self._open_folder(entry.dest_path)
+        elif action == "open_scratch":
+            self._open_folder(entry.kept_dir)
+        elif action in ("dismiss", "retry"):
+            from ..core.failed_keep import discard_kept
+            nzb = Path(entry.nzb_path) if entry.nzb_path else None
+            if action == "retry" and (nzb is None or not nzb.exists()):
+                self._say("log.retry_missing", "warning", path=entry.nzb_path)
+                return
+            if entry.kept_dir:
+                discard_kept(entry.kept_dir)
+            self._history.update(entry.id, seen=True, kept_dir="", kept_bytes=0)
+            self._card_id = self._last_entry_id = ""
+            if action == "retry":
+                self._download_queue.append(nzb)
+                self._say("log.queued_again", "info", name=nzb.name)
+                if not self._state.is_downloading:
+                    self._start_next_download()
+
+    def _open_folder(self, path: str) -> None:
+        try:
+            if path and Path(path).exists():
+                os.startfile(str(path))
+            else:
+                self._say("log.folder_missing", "warning", path=path)
+        except Exception as e:
+            self._say("log.cannot_open", "warning", path=path, error=e)
 
     def _setup_drag_and_drop(self) -> None:
         """Setup drag-and-drop for NZB files using tkinterdnd2.
@@ -324,14 +655,14 @@ class DLERApp:
                     logger.info(f"[DND] Found with original path: {path_orig}")
 
         if not nzb_files:
-            self._log("No valid NZB files dropped", "warning")
+            self._say("log.no_nzb", "warning")
             logger.warning(f"[DND] No valid NZB found. Raw: {repr(raw_data)}")
             return
 
         # Add to queue
         for path in nzb_files:
             self._download_queue.append(path)
-            self._log(f"Queued: {path.name}", "info")
+            self._say("log.queued", "info", name=path.name)
             logger.info(f"Queued (drag-drop): {path.name}")
 
         self._update_queue_info()
@@ -343,8 +674,6 @@ class DLERApp:
     def _get_logo_path(self) -> Optional[Path]:
         """Get the path to logo.png."""
         logo_path = Path(__file__).parent.parent.parent / "logo.png"
-        if not logo_path.exists():
-            logo_path = Path("C:/dler/logo.png")
         return logo_path if logo_path.exists() else None
 
     def _set_window_icon(self) -> None:
@@ -380,349 +709,6 @@ class DLERApp:
 
         return None
 
-    def _create_header(self, parent) -> None:
-        """Create header with logo and title."""
-        header = ttk.Frame(parent)
-        header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 20))
-        header.columnconfigure(1, weight=1)
-
-        # Logo + Title frame
-        title_frame = ttk.Frame(header)
-        title_frame.grid(row=0, column=0, sticky="w")
-
-        # Load and display logo
-        self._logo_image = self._load_logo()
-        if self._logo_image:
-            logo_label = ttk.Label(title_frame, image=self._logo_image)
-            logo_label.pack(side="left", padx=(0, 12))
-
-        # Title text
-        text_frame = ttk.Frame(title_frame)
-        text_frame.pack(side="left")
-
-        title = ttk.Label(text_frame, text="DLER", font=FONT_TITLE)
-        title.pack(anchor="w")
-
-        subtitle = ttk.Label(text_frame, text="NZB Downloader", font=FONT_SUBTITLE)
-        subtitle.pack(anchor="w")
-
-        # Settings button
-        self._settings_btn = ttk.Button(
-            header,
-            text="Settings",
-            command=self._show_settings,
-            width=12
-        )
-        self._settings_btn.grid(row=0, column=1, sticky="e")
-
-    def _create_speed_panel(self, parent) -> None:
-        """Create fixed-size speed display panel."""
-        # Outer frame with fixed dimensions
-        speed_outer = ttk.Frame(parent, width=SPEED_PANEL_WIDTH, height=SPEED_PANEL_HEIGHT)
-        speed_outer.grid(row=1, column=0, sticky="nsew", padx=(0, 12), pady=(0, 12))
-        speed_outer.grid_propagate(False)  # FIXED SIZE
-
-        # LabelFrame inside
-        speed_frame = ttk.LabelFrame(speed_outer, text=" TRANSFER ", padding=8)
-        speed_frame.pack(fill="both", expand=True)
-
-        # Inner display (LCD effect)
-        display = ttk.Frame(speed_frame, relief="sunken", borderwidth=2)
-        display.pack(fill="both", expand=True, padx=4, pady=4)
-
-        # Center content
-        center = ttk.Frame(display)
-        center.place(relx=0.5, rely=0.5, anchor="center")
-
-        # Speed value (fixed width, larger)
-        self._speed_var = tk.StringVar(value="0.0")
-        speed_label = ttk.Label(
-            center,
-            textvariable=self._speed_var,
-            font=FONT_SPEED_VALUE,
-            width=7,
-            anchor="center"
-        )
-        speed_label.pack()
-
-        # Unit (adaptive)
-        self._speed_unit_var = tk.StringVar(value="MB/s")
-        unit_label = ttk.Label(
-            center,
-            textvariable=self._speed_unit_var,
-            font=FONT_SPEED_UNIT
-        )
-        unit_label.pack()
-
-    def _create_progress_panel(self, parent) -> None:
-        """Create fixed-size progress panel."""
-        # Outer frame with fixed height
-        progress_outer = ttk.Frame(parent, height=PROGRESS_PANEL_HEIGHT)
-        progress_outer.grid(row=1, column=1, sticky="nsew", pady=(0, 12))
-        progress_outer.grid_propagate(False)  # FIXED HEIGHT
-
-        # LabelFrame inside
-        progress_frame = ttk.LabelFrame(progress_outer, text=" PROGRESS ", padding=12)
-        progress_frame.pack(fill="both", expand=True)
-        progress_frame.columnconfigure(0, weight=1)
-
-        # File name (fixed width with ellipsis)
-        self._file_var = tk.StringVar(value="No file selected")
-        file_label = ttk.Label(
-            progress_frame,
-            textvariable=self._file_var,
-            font=("Segoe UI", 10, "bold"),
-            width=50,
-            anchor="w"
-        )
-        file_label.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
-
-        # Progress bar
-        bar_frame = ttk.Frame(progress_frame)
-        bar_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        bar_frame.columnconfigure(0, weight=1)
-
-        self._progress_var = tk.DoubleVar(value=0.0)
-        self._progress_bar = ttk.Progressbar(
-            bar_frame,
-            variable=self._progress_var,
-            maximum=100,
-            mode='determinate',
-            length=350
-        )
-        self._progress_bar.grid(row=0, column=0, sticky="ew", padx=(0, 12))
-
-        # Percentage (fixed width)
-        self._percent_var = tk.StringVar(value="  0.0%")
-        percent_label = ttk.Label(
-            bar_frame,
-            textvariable=self._percent_var,
-            font=FONT_VALUE,
-            width=7,
-            anchor="e"
-        )
-        percent_label.grid(row=0, column=1)
-
-        # Bottom row: ETA and size
-        bottom = ttk.Frame(progress_frame)
-        bottom.grid(row=2, column=0, columnspan=2, sticky="ew")
-        bottom.columnconfigure(1, weight=1)
-
-        # ETA
-        eta_frame = ttk.Frame(bottom)
-        eta_frame.grid(row=0, column=0, sticky="w")
-
-        ttk.Label(eta_frame, text="ETA:", font=FONT_LABEL).pack(side="left")
-        self._eta_var = tk.StringVar(value="  --:--")
-        ttk.Label(
-            eta_frame,
-            textvariable=self._eta_var,
-            font=FONT_VALUE,
-            width=10,
-            anchor="w"
-        ).pack(side="left", padx=(8, 0))
-
-        # Size
-        size_frame = ttk.Frame(bottom)
-        size_frame.grid(row=0, column=1, sticky="e")
-
-        self._size_var = tk.StringVar(value="0.00 MB / 0.00 MB")
-        ttk.Label(
-            size_frame,
-            textvariable=self._size_var,
-            font=FONT_VALUE_SMALL,
-            anchor="e"
-        ).pack(side="right")
-
-    def _create_speed_graph_panel(self, parent) -> None:
-        """Create speed graph panel with Windows 11-style animated chart."""
-        if not HAS_SPEED_GRAPH:
-            logger.warning("SpeedGraphWidget not available")
-            return
-
-        # Outer frame with fixed height
-        graph_outer = ttk.Frame(parent, height=GRAPH_PANEL_HEIGHT)
-        graph_outer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        graph_outer.grid_propagate(False)  # FIXED HEIGHT
-
-        # LabelFrame inside
-        graph_frame = ttk.LabelFrame(graph_outer, text=" SPEED HISTORY ", padding=4)
-        graph_frame.pack(fill="both", expand=True)
-        graph_frame.columnconfigure(0, weight=1)
-        graph_frame.rowconfigure(0, weight=1)
-
-        # Create the speed graph widget (keeps all data, compresses to fit)
-        self._speed_graph = SpeedGraphWidget(
-            graph_frame,
-            width=650,
-            height=70,
-            update_interval_ms=100
-        )
-        self._speed_graph.pack(fill="both", expand=True, padx=1, pady=1)
-
-        # Start animation
-        self._speed_graph.start_animation()
-
-    def _create_stats_panel(self, parent) -> None:
-        """Create statistics panel with elegant subframes."""
-        # Outer frame
-        stats_outer = ttk.Frame(parent, height=STATS_PANEL_HEIGHT)
-        stats_outer.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 12))
-        stats_outer.grid_propagate(False)  # FIXED HEIGHT
-
-        # Main container for 3 metric boxes
-        stats_container = ttk.Frame(stats_outer)
-        stats_container.pack(fill="both", expand=True)
-
-        # Equal distribution
-        stats_container.columnconfigure(0, weight=1, uniform="stat")
-        stats_container.columnconfigure(1, weight=1, uniform="stat")
-        stats_container.columnconfigure(2, weight=1, uniform="stat")
-        stats_container.rowconfigure(0, weight=1)
-
-        # Segments subframe
-        self._segments_var = tk.StringVar(value="0 / 0")
-        self._create_metric_box(stats_container, "SEGMENTS", self._segments_var, 0)
-
-        # Connections subframe
-        self._conn_var = tk.StringVar(value="0 / 0")
-        self._create_metric_box(stats_container, "CONNECTIONS", self._conn_var, 1)
-
-        # Queues subframe
-        self._queues_var = tk.StringVar(value="0 / 0")
-        self._create_metric_box(stats_container, "QUEUES", self._queues_var, 2)
-
-    def _create_metric_box(self, parent, title: str, var: tk.StringVar, col: int) -> None:
-        """Create an elegant metric box with title and value."""
-        # Outer LabelFrame
-        box = ttk.LabelFrame(parent, text=f" {title} ", padding=8)
-        box.grid(row=0, column=col, sticky="nsew", padx=4, pady=2)
-
-        # Inner display frame (LCD effect)
-        display = ttk.Frame(box, relief="sunken", borderwidth=1)
-        display.pack(fill="both", expand=True, padx=2, pady=2)
-
-        # Centered value
-        value_label = ttk.Label(
-            display,
-            textvariable=var,
-            font=FONT_VALUE,
-            anchor="center"
-        )
-        value_label.pack(expand=True, fill="both", pady=4)
-
-    def _create_queue_panel(self, parent) -> None:
-        """Create fixed-size queue panel."""
-        # Outer frame
-        queue_outer = ttk.Frame(parent)
-        queue_outer.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(0, 12))
-        queue_outer.columnconfigure(0, weight=1)
-        queue_outer.rowconfigure(0, weight=1)
-
-        # LabelFrame for logs
-        log_frame = ttk.LabelFrame(queue_outer, text=" LOGS ", padding=10)
-        log_frame.pack(fill="both", expand=True)
-        log_frame.columnconfigure(0, weight=1)
-        log_frame.rowconfigure(0, weight=1)
-
-        # Text widget for logs (read-only)
-        list_frame = ttk.Frame(log_frame)
-        list_frame.grid(row=0, column=0, sticky="nsew")
-        list_frame.columnconfigure(0, weight=1)
-        list_frame.rowconfigure(0, weight=1)
-
-        self._log_text = tk.Text(
-            list_frame,
-            height=4,
-            font=FONT_VALUE_SMALL,
-            wrap="none",
-            state="disabled",
-            cursor="arrow",
-            # tk.Text is not ttk-themed: set dark colors explicitly so it doesn't
-            # render as a white box inside the park-dark interface (#313131 panels).
-            bg="#262626",
-            fg="#d4d4d4",
-            insertbackground="#eeeeee",
-            selectbackground="#2d9254",
-            selectforeground="#ffffff",
-            relief="flat",
-            borderwidth=0,
-            highlightthickness=0,
-        )
-        self._log_text.grid(row=0, column=0, sticky="nsew")
-
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self._log_text.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self._log_text.configure(yscrollcommand=scrollbar.set)
-
-        # Configure log text tags for colors
-        self._log_text.tag_configure("time", foreground="#666666")
-        self._log_text.tag_configure("info", foreground="#808080")
-        self._log_text.tag_configure("success", foreground="#4CAF50")
-        self._log_text.tag_configure("warning", foreground="#FFA726")
-        self._log_text.tag_configure("error", foreground="#EF5350")
-
-        # Status bar
-        status_frame = ttk.Frame(log_frame)
-        status_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
-
-        self._queue_info_var = tk.StringVar(value="Ready")
-        ttk.Label(
-            status_frame,
-            textvariable=self._queue_info_var,
-            font=FONT_LABEL
-        ).pack(side="left")
-
-        # Downloaded total
-        self._total_var = tk.StringVar(value="")
-        ttk.Label(
-            status_frame,
-            textvariable=self._total_var,
-            font=FONT_VALUE_SMALL
-        ).pack(side="right")
-
-        # Keep reference for compatibility (some code still uses _queue_listbox)
-        self._queue_listbox = None
-
-    def _create_action_bar(self, parent) -> None:
-        """Create action buttons."""
-        action_frame = ttk.Frame(parent)
-        action_frame.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(5, 0))
-        action_frame.columnconfigure(1, weight=1)
-
-        # Add NZB
-        self._add_btn = ttk.Button(
-            action_frame,
-            text="+ Add NZB",
-            command=self._add_nzb,
-            width=14
-        )
-        self._add_btn.grid(row=0, column=0, sticky="w")
-
-        # Right buttons
-        btn_frame = ttk.Frame(action_frame)
-        btn_frame.grid(row=0, column=2, sticky="e")
-
-        self._pause_btn = tk.Button(
-            btn_frame,
-            text="Pause",
-            command=self._toggle_pause,
-            width=10,
-            state="disabled",
-            font=FONT_LABEL
-        )
-        self._pause_btn.pack(side="left", padx=(0, 8))
-
-        self._stop_btn = tk.Button(
-            btn_frame,
-            text="Stop",
-            command=self._stop_download,
-            width=10,
-            state="disabled",
-            font=FONT_LABEL
-        )
-        self._stop_btn.pack(side="left")
-
     def _load_config(self) -> None:
         """Load configuration."""
         try:
@@ -732,51 +718,129 @@ class DLERApp:
         except Exception as e:
             logger.warning(f"Could not load config: {e}")
             self._config = None
+        self._apply_ui_settings()
+
+    def _purge_download_temp(self, reason: str = "") -> None:
+        """Remove leftover files from interrupted/crashed prior downloads so they
+        never pollute future extractions. DLER is sequential and successful
+        downloads self-clean, so between downloads the scratch should be empty —
+        anything here is stale. SAFE to call at startup and at download start
+        (before this download writes anything)."""
+        import shutil
+        from pathlib import Path
+        try:
+            temp = Path(self._config.download.output_dir).resolve()
+        except Exception:
+            return
+        if not temp.exists() or not temp.is_dir():
+            return
+        # HARD SAFETY GUARD — refuse to purge anything but a dedicated sub-scratch.
+        home = Path.home().resolve()
+        sensitive = {home, (home / "Downloads").resolve(), (home / "Documents").resolve(),
+                     (home / "Desktop").resolve(), Path(temp.anchor).resolve()}
+        if temp in sensitive or len(temp.parts) <= 2:
+            logger.warning("[CLEAN] refusing to purge non-scratch dir %s (configure a dedicated download temp)", temp)
+            return
+        # Everything goes except the files of a failed release kept aside.
+        from ..core.failed_keep import purge_scratch
+        removed, freed = purge_scratch(temp)
+        if removed:
+            logger.info("[CLEAN] purged %d stale item(s) (~%d MB) from %s [%s]",
+                        removed, freed // 1_000_000, temp, reason or "auto")
+
+    def _keep_failed_release(self, release_name: str):
+        """A release failed: put its files aside instead of letting the next
+        download purge them. Not after a STOP (the user chose to drop it).
+
+        Every failure is kept until the user dismisses or retries it (its
+        card); the oldest are only dropped when a new download needs the room
+        (see _make_room_for)."""
+        if self._stop_requested:
+            return None, 0
+        try:
+            from pathlib import Path
+            from ..core.failed_keep import keep_failed_release
+            temp = Path(self._config.download.output_dir).resolve()
+            home = Path.home().resolve()
+            sensitive = {home, (home / "Downloads").resolve(), (home / "Documents").resolve(),
+                         (home / "Desktop").resolve(), Path(temp.anchor).resolve()}
+            if temp in sensitive or len(temp.parts) <= 2:
+                return None, 0               # same guard as the purge: dedicated work folder only
+            kept, size = keep_failed_release(temp, release_name)
+            if kept is not None:
+                logger.info("[KEEP] failed release kept aside: %s (%d MB)", kept, size // 1_000_000)
+                self._say("log.kept", "warning", path=kept)
+            return kept, size
+        except Exception as e:
+            logger.debug(f"[KEEP] skipped: {e}")
+            return None, 0
+
+    def _make_room_for(self, needed_bytes: int) -> None:
+        """Before a download: if the work disk lacks room for it, drop the
+        oldest kept failures (and forget their folder in the history)."""
+        try:
+            from ..core.failed_keep import make_room
+            removed = make_room(self._config.download.output_dir, int(needed_bytes * 1.05))
+            if not removed:
+                return
+            gone = {str(Path(p)) for p in removed}
+            for e in self._history.entries():
+                if e.kept_dir and str(Path(e.kept_dir)) in gone:
+                    self._history.update(e.id, kept_dir="", kept_bytes=0)
+            logger.info("[KEEP] %d kept failure(s) deleted to make room for the download", len(removed))
+            self._say("log.kept_dropped", "warning", count=len(removed))
+        except Exception as e:
+            logger.debug(f"[KEEP] make room skipped: {e}")
+
+    def _say(self, key: str, level: str = "info", count=None, **kw) -> None:
+        """A journal line in the language of the interface (any thread).
+        ``count`` picks the singular or plural form of ``key``."""
+        try:
+            tr = self._view.tr
+            text = tr.plural(key, count, **kw) if count is not None else tr.t(key, **kw)
+        except Exception:
+            text = key
+        self._log(text, level)
+
+    def _tr(self, key: str, **kw) -> str:
+        try:
+            return self._view.tr.t(key, **kw)
+        except Exception:
+            return key
 
     def _log(self, message: str, level: str = "info") -> None:
-        """
-        Add a message to the logs panel.
-
-        Args:
-            message: The message to display
-            level: One of 'info', 'success', 'warning', 'error'
-        """
+        """Add a line to the journal (any thread)."""
         from datetime import datetime
+        stamp = datetime.now().strftime("%H:%M:%S")
+        self._journal_last = (stamp, str(message), level)
 
         def update():
-            self._log_text.configure(state="normal")
+            view = getattr(self, "_view", None)
+            if view is not None:
+                view.append_log(stamp, str(message), level)
 
-            # Add timestamp
-            timestamp = datetime.now().strftime("%H:%M:%S")
-            self._log_text.insert("end", f"{timestamp} ", "time")
-
-            # Add message with appropriate tag
-            self._log_text.insert("end", f"{message}\n", level)
-
-            # Auto-scroll to bottom
-            self._log_text.see("end")
-
-            # Limit to last 100 lines to prevent memory issues
-            lines = int(self._log_text.index('end-1c').split('.')[0])
-            if lines > 100:
-                self._log_text.delete("1.0", f"{lines - 100}.0")
-
-            self._log_text.configure(state="disabled")
-
-        # Schedule on main thread if called from background thread
-        self._master.after(0, update)
+        try:
+            self._master.after(0, update)       # Tk calls from the main thread only
+        except Exception:
+            pass
 
     def _show_settings(self) -> None:
         """Show settings dialog."""
-        SettingsDialog(self._master, self._config, self._on_settings_saved)
+        SettingsDialog(self._master, self._config, self._on_settings_saved,
+                       theme=self._view.theme, lang=self._view.tr.lang, scale=self._view.scale)
 
     def _on_settings_saved(self, config) -> None:
         """Handle settings save."""
         self._config = config
         self._queue_info_var.set("Settings saved")
+        self._apply_ui_settings()
+        # A running engine keeps its settings through the current release.
+        # Rebuild it on the next one, including when saved mid-transfer.
+        self._refresh_engine = True
         if self._turbo_engine and not self._state.is_downloading:
             self._turbo_engine = None
         self._start_watch_folder()
+        self._start_ingest_api()
 
     def _add_nzb(self) -> None:
         """Add NZB files."""
@@ -791,7 +855,7 @@ class DLERApp:
         for f in files:
             path = Path(f)
             self._download_queue.append(path)
-            self._log(f"Queued: {path.name}", "info")
+            self._say("log.queued", "info", name=path.name)
             logger.info(f"Queued: {path.name}")
 
         self._update_queue_info()
@@ -838,16 +902,51 @@ class DLERApp:
             p = _P(path)
             self._download_queue.append(p)
             self._update_queue_info()
-            self._log(f"Watchfolder: queued {p.name}", "info")
+            self._say("log.watch_queued", "info", name=p.name)
             auto = getattr(self._config.watchfolder, "auto_start", True)
             if auto and not self._state.is_downloading:
                 self._start_next_download()
         self._master.after_idle(_add)
 
+    def _start_ingest_api(self) -> None:
+        """(Re)start the local NZB ingest HTTP API from current config."""
+        self._stop_ingest_api()
+        ia = getattr(self._config, "ingest_api", None)
+        if not ia or not ia.enabled:
+            return
+        try:
+            from pathlib import Path as _P
+
+            from ..core.ingest_api import IngestApiServer
+            from ..utils.config import CONFIG_DIR
+            spool = _P(CONFIG_DIR) / "ingest_spool"
+            self._ingest_api = IngestApiServer(
+                host=ia.host, port=ia.port, token=ia.token,
+                on_nzb=self._on_watch_nzb, spool_dir=spool,
+            )
+            self._ingest_api.start()
+            self._say("log.api_listening", "info", host=ia.host, port=ia.port)
+        except Exception as e:
+            logger.warning(f"[INGEST] failed to start: {e}")
+            self._ingest_api = None
+
+    def _stop_ingest_api(self) -> None:
+        srv = getattr(self, "_ingest_api", None)
+        if srv is not None:
+            try:
+                srv.stop()
+            except Exception:
+                pass
+            self._ingest_api = None
+
     def _build_script_context(self, release, nzb, output_dir, extract_dir,
                               success, repaired, files_extracted, download_bytes,
                               duration_s=0.0, segments_done=0, segments_total=0,
-                              connections=0, num_processes=1) -> dict:
+                              connections=0, num_processes=1,
+                              drain_engaged=False, drain_aborted=False,
+                              dl_mbps=0.0, dl_s=0.0, final_mbps=0.0, final_s=0.0,
+                              final_kind="", final_bytes=0, total_s=0.0,
+                              freethreaded=False) -> dict:
         dur = float(duration_s or 0)
         avg = (int(download_bytes or 0) / dur / 1e6) if dur > 0 else 0.0
         return {"release": release, "nzb": str(nzb or ""), "output_dir": str(output_dir or ""),
@@ -856,19 +955,164 @@ class DLERApp:
                 "download_bytes": int(download_bytes or 0),
                 "duration_s": int(dur), "avg_speed_mbps": round(avg, 1),
                 "segments_done": int(segments_done or 0), "segments_total": int(segments_total or 0),
-                "connections": int(connections or 0), "num_processes": int(num_processes or 1)}
+                "connections": int(connections or 0), "num_processes": int(num_processes or 1),
+                # flux-tendu MP drain mode — reflects the REAL path taken so the
+                # recap card never hardcodes 295/170. drain_engaged True means the
+                # inner file was streamed to the destination via the overlapped demux;
+                # drain_aborted True means it engaged but aborted (PAR2/CRC) and
+                # the existing extractor produced the output instead.
+                "drain_engaged": bool(drain_engaged), "drain_aborted": bool(drain_aborted),
+                "dl_mbps": float(dl_mbps or 0), "dl_s": float(dl_s or 0),
+                "final_mbps": float(final_mbps or 0), "final_s": float(final_s or 0),
+                "final_kind": str(final_kind or ""), "final_bytes": int(final_bytes or 0),
+                "total_s": float(total_s or 0), "freethreaded": bool(freethreaded)}
+
+    def _relocate_direct_release(self, scratch_dir: Path, final_dir: Path,
+                                 reloc_result=None) -> Tuple[Path, bool, bool]:
+        """Finish a direct ("no archive") release once its download is over.
+
+        Returns ``(directory holding the release, verified, repaired)`` where
+        ``verified`` means the payload is known intact (clean transfer, or PAR2
+        repaired it) so post-processing must not run PAR2 again.
+
+        * ``reloc_result.ok``: the overlapped relocation (StreamRelocator)
+          already put the payload on the destination during the download and
+          released its sources — only scratch leftovers remain to be removed.
+        * otherwise the payload is relocated now. If the download was NOT
+          proven clean, PAR2 verifies/repairs on the fast scratch disk FIRST
+          (it used to run on the slow destination disk, after the copy).
+          Recovery files are never copied once the payload is verified.
+
+        Never loses data: a source is only deleted after its copy succeeded.
+        """
+        import time as _t
+        import shutil
+
+        def _purge_scratch() -> None:
+            for f in list(scratch_dir.iterdir()):
+                try:
+                    f.unlink() if f.is_file() else shutil.rmtree(f, ignore_errors=True)
+                except Exception:
+                    pass
+            try:
+                scratch_dir.rmdir()
+            except Exception:
+                pass
+
+        # --- overlapped relocation already done ---------------------------------
+        if reloc_result is not None and getattr(reloc_result, "ok", False):
+            mb = reloc_result.bytes_relocated / 1e6
+            secs = max(float(reloc_result.seconds), 0.001)
+            logger.info(f"[DIRECT] relocated {mb:.0f} MB from scratch to destination overlapped with the download "
+                        f"({secs:.1f}s, {mb / secs:.0f} MB/s)")
+            self._final_kind = "relocation"
+            self._final_bytes = int(reloc_result.bytes_relocated)
+            self._final_s = float(reloc_result.seconds)
+            _purge_scratch()              # proven-clean download: recovery files are useless
+            return final_dir, True, False
+
+        # --- relocate now ---------------------------------------------------------
+        verified = bool(getattr(self, "_dl_clean", False))
+        repaired = False
+        if not verified and self._config and self._config.postprocess.enabled:
+            try:
+                from ..core.post_processor import PostProcessor
+                pp = PostProcessor(
+                    download_dir=scratch_dir, extract_dir=scratch_dir,
+                    par2_path=self._config.postprocess.par2_path or None,
+                    sevenzip_path=self._config.postprocess.sevenzip_path or None)
+                pp.par2_threads = getattr(self._config.postprocess, "par2_threads", 0)
+                pp.par2_memory_mb = getattr(self._config.postprocess, "par2_memory_mb", 0)
+                par2_files = pp.find_par2_files(scratch_dir)
+                if par2_files and pp.par2_path:
+                    self._queue_info_var.set("PAR2 verify/repair...")
+                    self._say("log.par2_before_move", "info")
+                    verified, repaired, msg = pp.verify_par2(par2_files[0])
+                    logger.info(f"[DIRECT] PAR2 on scratch: verified={verified} "
+                                f"repaired={repaired} ({msg})")
+            except Exception as e:
+                logger.warning(f"[DIRECT] PAR2 on scratch failed to run: {e}")
+
+        final_dir.mkdir(parents=True, exist_ok=True)
+        self._queue_info_var.set("Relocating to destination...")
+        t0 = _t.time()
+        moved = 0
+        for f in sorted(scratch_dir.iterdir()):
+            if not f.is_file():
+                continue
+            if verified and f.suffix.lower() == ".par2":
+                try:
+                    f.unlink()            # payload verified: never copy recovery files
+                except Exception:
+                    pass
+                continue
+            target = final_dir / f.name
+            try:
+                # Source read overlapped with the unbuffered destination write.
+                # Safe: the scratch source is kept until the copy returned.
+                from ..core.unbuffered_writer import overlapped_copy
+                moved += overlapped_copy(f, target, write_through=False)
+                f.unlink()
+            except Exception as e:
+                logger.warning(f"[DIRECT] unbuffered relocate failed for {f.name}, "
+                               f"falling back to copy: {e}")
+                shutil.copy2(f, target)
+                try:
+                    moved += target.stat().st_size
+                except Exception:
+                    pass
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+        dt = max(_t.time() - t0, 0.001)
+        logger.info(f"[DIRECT] relocated {moved / 1e6:.0f} MB from scratch to destination in {dt:.1f}s "
+                    f"({moved / 1e6 / dt:.0f} MB/s)")
+        self._final_kind = "relocation"
+        self._final_bytes = int(moved)
+        self._final_s = float(dt)
+        try:
+            scratch_dir.rmdir()
+        except Exception:
+            pass
+        return final_dir, verified, repaired
 
     def _fire_post_script(self, context: dict) -> None:
+        """Queue the post-process hook and return immediately.
+
+        The hook can run for seconds (and up to ``timeout_s`` if it hangs); the
+        next queued download must not wait for it. Scripts run one at a time, in
+        order, on a single background thread."""
         ps = getattr(self._config, "post_script", None)
         if not ps or not ps.enabled or not ps.command.strip():
             return
-        try:
-            from ..core.post_script import run_post_script
-            self._log("Running post-process script...", "info")
-            ok, msg = run_post_script(ps.command, context, timeout_s=ps.timeout_s)
-            self._log(f"Post-script: {msg}", "success" if ok else "warning")
-        except Exception as e:
-            logger.warning(f"[POST-SCRIPT] error: {e}")
+        import queue as _queue
+        q = getattr(self, "_post_script_queue", None)
+        if q is None:
+            q = self._post_script_queue = _queue.SimpleQueue()
+        q.put((ps.command, dict(context), ps.timeout_s))
+        worker = getattr(self, "_post_script_thread", None)
+        if worker is None or not worker.is_alive():
+            worker = threading.Thread(target=self._post_script_worker,
+                                      name="DLER-PostScript", daemon=True)
+            self._post_script_thread = worker
+            worker.start()
+
+    def _post_script_worker(self) -> None:
+        import queue as _queue
+        q = self._post_script_queue
+        while True:
+            try:
+                command, context, timeout_s = q.get(timeout=2.0)
+            except _queue.Empty:
+                return                      # idle: a later hook starts a new worker
+            try:
+                from ..core.post_script import run_post_script
+                self._say("log.script_running", "info")
+                ok, msg = run_post_script(command, context, timeout_s=timeout_s)
+                self._say("log.script_result", "success" if ok else "warning", message=msg)
+            except Exception as e:
+                logger.warning(f"[POST-SCRIPT] error: {e}")
 
     def _start_next_download(self) -> None:
         """Start next download."""
@@ -877,10 +1121,11 @@ class DLERApp:
             self._stop_btn.config(state="disabled")
             self._pause_btn.config(state="disabled")
             self._queue_info_var.set("Queue complete")
+            self._batch_pos = 0
             return
 
         if not self._config or not self._config.server.host:
-            messagebox.showerror("Configuration Error", "Please configure server settings first.")
+            messagebox.showerror(self._tr("msg.no_server.title"), self._tr("msg.no_server.text"))
             return
 
         nzb_path = self._download_queue.pop(0)
@@ -896,19 +1141,58 @@ class DLERApp:
             self._speed_graph.reset()
         self._gui_speed = None
 
+        # New interface: a fresh model for this release
+        try:
+            from ..core.failure_codes import disk_of
+            self._batch_pos += 1
+            self._card_id = self._last_entry_id = ""
+            self._mp_last_agg = None
+            self._payload_estimate = 0
+            self._feed.begin(nzb_path.stem, 0, self._batch_pos, self._batch_pos + len(self._download_queue),
+                             nzb_path=str(nzb_path),
+                             scratch_disk=disk_of(self._config.download.output_dir),
+                             dest_disk=disk_of(self._config.postprocess.extract_dir))
+            self._feed.queue_caps(self._config.turbo.raw_queue_size, self._config.turbo.write_queue_size)
+            self._dest_rate_hint = self._history.average_dest_rate(self._config.postprocess.extract_dir)
+        except Exception as e:
+            logger.debug(f"[VIEW] feed not started: {e}")
+
         # Log download start
-        self._log(f"Starting: {nzb_path.name}", "info")
+        self._say("log.starting", "info", name=nzb_path.name)
 
         thread = threading.Thread(target=self._download_thread, args=(nzb_path,), daemon=True)
+        self._work_thread = thread          # alive from the first byte to the end of post-processing
         thread.start()
 
     def _download_thread(self, nzb_path: Path) -> None:
         """Background download."""
         self._stop_requested = False        # fresh download — clear any prior STOP
+        self._purge_download_temp("download-start")
         self._active_processor = None
         streaming_pp = None  # Streaming post-processor for early PAR2
         streaming_extractor = None  # Streaming RAR extractor
+        # flux-tendu live splice: StreamingRouter probes header bytes and streams
+        # plain stored RAR straight to the destination during download. Constructed
+        # below (even for obfuscated NZBs — it probes by bytes, not filenames).
+        router = None  # StreamingRouter (flux-tendu streaming extraction)
+        router_owns = False  # Sticky: once the Router engages it owns extraction
+        # One owner for speculative archive writes in either download mode.
+        drain_controller = drain_result = archive_events = drain_completed = None
+        archive_ok = True
         direct_to_destination = False  # True if downloading directly to final location
+        # Direct fast-path: download to a scratch subfolder (fast), then
+        # unbuffered-relocate to the final dir post-download. Both set in the
+        # direct setup block below; used by the post-download relocate.
+        direct_scratch_dir = None  # scratch subfolder the engine downloads to
+        direct_final_dir = None    # target dir files are relocated to
+        # Overlapped relocation of direct releases (copy to the destination WHILE downloading).
+        reloc_driver = None        # RelocationDriver (thread pumping a StreamRelocator)
+        reloc_result = None        # RelocateResult once the download is over
+        # Extract-while-downloading through UnRAR for the sets flux-tendu declines
+        # (compressed / multi-file / password-protected).
+        overlap_unrar = None       # OverlappedUnrar
+        unrar_overlap_ok = False   # True once it produced the complete, checksummed output
+        direct_par2_repaired = False  # PAR2 repaired the payload on scratch
         release_title = nzb_path.stem
         has_archives = True  # Default to True for safety
         is_obfuscated = False  # Assume not obfuscated unless detected
@@ -916,7 +1200,8 @@ class DLERApp:
 
         try:
             self._last_pp_result = None
-            if self._turbo_engine is None:
+            if self._turbo_engine is None or getattr(self, "_refresh_engine", False):
+                self._refresh_engine = False
                 self._init_engine()
 
             if self._turbo_engine is None:
@@ -925,15 +1210,24 @@ class DLERApp:
                 return
 
             # === NZB ANALYSIS: Get metadata before download ===
+            from ..core.nzb_parser import scan_nzb
+            use_mp = bool(self._config.turbo.use_multiprocess)
+            parse_start = time.time()
+            overview = scan_nzb(nzb_path, keep_segments=not use_mp)
+            parse_end = time.time()
+            logger.info("[NZB] parsed %d files in %.3fs", len(overview.files), parse_end - parse_start)
+            if self._stop_requested:
+                return
+            metadata = None
             nzb_password = None  # Password from NZB metadata
 
             # Extract password from NZB ALWAYS (needed for RAM mode even if disk post-processing disabled)
             try:
                 from ..core.post_processor import PostProcessor
-                metadata = PostProcessor.parse_nzb_metadata(nzb_path)
+                metadata = PostProcessor.parse_nzb_metadata(nzb_path, overview)
                 if metadata.password:
                     nzb_password = metadata.password
-                    logger.info(f"[NZB] Password extracted: {'*' * len(nzb_password)}")
+                    logger.info("[NZB] Archive password found")
             except Exception as e:
                 logger.warning(f"[NZB] Could not extract password: {e}")
 
@@ -943,15 +1237,14 @@ class DLERApp:
                 try:
                     from ..core.post_processor import quick_nzb_analysis
 
-                    release_title, has_archives, is_obfuscated = quick_nzb_analysis(nzb_path)
+                    release_title, has_archives, is_obfuscated = quick_nzb_analysis(nzb_path, overview)
 
                     # === ADAPTIVE CLASSIFICATION: Analyze NZB before download ===
                     extraction_plan = None
                     if HAS_ADAPTIVE_EXTRACTOR and has_archives:
                         try:
-                            nzb_doc = NZBParser.parse(nzb_path)
                             classifier = ReleaseClassifier()
-                            classification = classifier.classify(nzb_doc.get_main_files())
+                            classification = classifier.classify(overview.get_main_files())
 
                             extraction_plan = ExtractionStrategy.create_plan(classification)
 
@@ -970,13 +1263,19 @@ class DLERApp:
                             extraction_plan = None
 
                     if not has_archives:
-                        # No RAR/ZIP → download directly to final destination
+                        # Download to scratch so destination writes can overlap reception.
                         final_dir = Path(self._config.postprocess.extract_dir) / release_title
-                        final_dir.mkdir(parents=True, exist_ok=True)
+                        direct_final_dir = final_dir
 
-                        self._turbo_engine.output_dir = final_dir
+                        direct_scratch_dir = Path(self._config.download.output_dir) / release_title
+                        direct_scratch_dir.mkdir(parents=True, exist_ok=True)
+
+                        self._turbo_engine.output_dir = direct_scratch_dir
                         direct_to_destination = True
-                        logger.info(f"DIRECT-TO-DESTINATION: No archives detected, downloading to {final_dir}")
+                        logger.info(
+                            f"DIRECT-TO-DESTINATION: No archives detected, downloading to "
+                            f"scratch {direct_scratch_dir} (destination {direct_final_dir})"
+                        )
                     else:
                         # Has archives → use temp dir (normal flow)
                         self._turbo_engine.output_dir = Path(self._config.download.output_dir)
@@ -988,10 +1287,31 @@ class DLERApp:
 
             # Get actual download dir after potential override
             download_dir = self._turbo_engine.output_dir
+            from ..core.overlapped_unrar import names_allow_overlap, rar_volume_plan
+            from ..core.overlapped_7z import volume_plan, download_first
+            from ..core.ram_rar import rar_volume_index_from_filename
+            _nzb_names = list(getattr(metadata, "filenames", None) or [])
+            if len(_nzb_names) != len(overview.files):
+                _nzb_names = []  # missing names would shift global indices
+            rar_order = rar_volume_plan(_nzb_names) if names_allow_overlap(_nzb_names) else {}
+            vols7 = volume_plan(_nzb_names)
+            first_files = ([_nzb_names[i] for i in sorted(rar_order, key=rar_order.get)]
+                           if rar_order else download_first(vols7 or []))
+            named_rar = any(rar_volume_index_from_filename(name) is not None
+                            for name in (_nzb_names or [f.filename for f in overview.files]))
+            can_extract = bool(self._config.postprocess.enabled and self._config.postprocess.extract_dir
+                               and self._config.postprocess.auto_extract and has_archives
+                               and not direct_to_destination)
+            # Do not assume NZB order for ambiguous, gapped or multiple RAR sets.
+            use_archive_events = can_extract and (
+                bool(first_files) or ((use_mp or is_obfuscated) and not named_rar))
+            legacy_streaming = can_extract and not (use_mp or use_archive_events or named_rar)
+            self._turbo_engine.on_file_complete = None
+            self._turbo_engine.on_file_issue = self._turbo_engine.on_file_closed = None
+
 
             # === STREAMING PAR2: Setup early verification ===
-            if (self._config and
-                self._config.postprocess.enabled and
+            if (not use_mp and not use_archive_events and self._config.postprocess.enabled and
                 getattr(self._config.postprocess, 'streaming_par2', False)):
                 try:
                     from ..core.post_processor import StreamingPostProcessor
@@ -1011,11 +1331,7 @@ class DLERApp:
             # === STREAMING EXTRACTION: Setup RAR extraction during download ===
             # IMPORTANT: Disabled for obfuscated NZBs because we can't reliably detect
             # when all RAR parts are complete (filenames aren't known until download)
-            if (self._config and
-                self._config.postprocess.enabled and
-                has_archives and
-                not direct_to_destination and
-                not is_obfuscated):
+            if legacy_streaming and not is_obfuscated:
                 try:
                     from ..core.post_processor import StreamingExtractor
 
@@ -1028,10 +1344,10 @@ class DLERApp:
                         password=nzb_password,  # Password from NZB metadata
                         max_parallel=2,  # Conservative during download
                         threads_per_extraction=4,
-                        on_extraction_start=lambda name: self._log(f"Streaming extract: {name}...", "info"),
-                        on_extraction_complete=lambda name, ok, n: self._log(
-                            f"Extracted: {name} ({n} files)" if ok else f"Extract failed: {name}",
-                            "success" if ok else "error"
+                        on_extraction_start=lambda name: self._say("log.stream_extract", "info", name=name),
+                        on_extraction_complete=lambda name, ok, n: self._say(
+                            "log.stream_extracted" if ok else "log.stream_extract_failed",
+                            "success" if ok else "error", name=name, n=n
                         )
                     )
                     if nzb_password:
@@ -1044,42 +1360,233 @@ class DLERApp:
             elif is_obfuscated and has_archives:
                 logger.info("Streaming Extraction DISABLED for obfuscated NZB - using post-download extraction")
 
+            # === FLUX-TENDU STREAMING ROUTER: Setup header-byte streaming ===
+            # The Router probes the archive HEADER bytes (not NZB filenames), so
+            # unlike StreamingExtractor it works for obfuscated NZBs too — that is
+            # the whole point. It streams plain stored RAR4/RAR5 directly to the
+            # destination during download, and falls back silently (finalize()
+            # returns False) for anything non-streamable. It NEVER deletes the
+            # downloaded volumes, so the proven extraction path is always intact.
+            #
+            # Reset any stale hook from a prior download on the reused engine first
+            # (the engine instance persists across downloads).
+            try:
+                self._turbo_engine.on_first_bytes = None
+            except Exception:
+                pass
+
+            if legacy_streaming:
+                try:
+                    from ..core.post_processor import StreamingRouter
+
+                    router_extract_dir = Path(self._config.postprocess.extract_dir) / release_title
+                    router = StreamingRouter(
+                        extract_dir=router_extract_dir,
+                        password=nzb_password,  # Same password StreamingExtractor uses
+                    )
+                    # Single-process engine fires on_first_bytes; MP degrades via the
+                    # lazy probe inside the Router on the first on_file_complete.
+                    try:
+                        self._turbo_engine.on_first_bytes = router.on_first_bytes
+                    except Exception as e:
+                        logger.debug(f"[STREAM] could not register on_first_bytes: {e}")
+                    logger.info(f"[STREAM] StreamingRouter armed (target: {router_extract_dir})")
+
+                except Exception as e:
+                    logger.warning(f"[STREAM] StreamingRouter setup failed: {e}")
+                    router = None
+
             # === COMBINED CALLBACK: Register with engine ===
             def combined_file_complete(file_path: Path, filename: str) -> None:
-                """Combined callback for PAR2 streaming and RAR extraction."""
+                """Combined callback for PAR2 streaming, Router, and RAR extraction.
+
+                Ordering is load-bearing:
+                  1. Router FIRST — it engages (and starts owning extraction) before
+                     anything else sees the volume.
+                  2. streaming_pp (PAR2) ALWAYS — verification is independent of
+                     extraction, so it runs regardless of who owns extraction.
+                  3. streaming_extractor ONLY IF the Router does NOT own this
+                     download — never let both write the same destination.
+
+                Sticky ownership: once router.streaming_active flips True it owns
+                extraction for the WHOLE download (router_owns latches True), so a
+                later volume that arrives after a transient inactive state can never
+                re-enable the StreamingExtractor and double-write.
+                """
+                nonlocal router_owns
+
+                # 1. Router FIRST (fully guarded — a streaming failure must never
+                #    raise into the download flow; the Router self-protects too).
+                if router is not None:
+                    try:
+                        router.on_file_complete(file_path, filename)
+                    except Exception as e:
+                        logger.debug(f"[STREAM] Router callback error: {e}")
+                    try:
+                        # Latch ownership the moment the Router engages.
+                        router_owns = router_owns or router.streaming_active
+                    except Exception:
+                        pass
+
+                # 2. PAR2 streaming — always (independent of extraction).
                 if streaming_pp:
                     try:
                         streaming_pp.on_file_complete(file_path, filename)
                     except Exception as e:
                         logger.debug(f"Streaming PAR2 callback error: {e}")
 
-                if streaming_extractor:
+                # 3. StreamingExtractor — gated: skip once the Router owns this
+                #    download so the destination is never written by both.
+                if streaming_extractor and not router_owns:
                     try:
                         streaming_extractor.on_file_complete(file_path, filename)
                     except Exception as e:
                         logger.debug(f"Streaming Extractor callback error: {e}")
 
-            # Only register callback if at least one streaming feature is active
-            if streaming_pp or streaming_extractor:
+            # Register the combined callback whenever any streaming feature is
+            # active. The Router is always armed when post-processing has archives,
+            # so this is effectively always set in the normal flow.
+            if streaming_pp or streaming_extractor or router:
                 self._turbo_engine.on_file_complete = combined_file_complete
 
-            self._parse_nzb_size(nzb_path)
+            self._parse_nzb_size(nzb_path, overview)
+            self._make_room_for(self._state.total_bytes)
 
             self._queue_info_var.set(f"Downloading...")
             logger.info(f"Starting: {nzb_path}")
 
             start_time = time.time()
-            used_multiprocess = False
-            if getattr(self._config.turbo, "use_multiprocess", False):
-                used_multiprocess = True
-                # Opt-in multiprocess (disk mode): shard files across processes to
-                # escape the GIL. Adapts the aggregate stats dict to the existing
-                # progress display via a lightweight stats object.
+            self._dl_start_ts = time.monotonic()
+            self._dl_last_inc_ts = self._dl_start_ts
+            self._dl_last_bytes = 0
+            self._final_kind = ""; self._final_bytes = 0; self._final_s = 0.0
+            self._drain_engaged_ts = 0.0
+            # True once the engine proved the transfer intact (every article
+            # present + yEnc CRC checked) -> post-processing may skip PAR2.
+            self._dl_clean = False
+            # The data is proven intact although articles are missing: they all
+            # belong to PAR2 recovery volumes (see TurboEngineV2.payload_clean).
+            self._dl_payload_clean = False
+            self._prior_par2_repaired = False     # a PAR2 repair made before post-processing (direct releases)
+            self._mp_last_agg = None      # last aggregate of the worker stats (RAM spool report)
+            if self._stop_requested:
+                return
+            from ..core.unbuffered_writer import set_download_active, set_spool_pressure
+
+            def _archive_progress():
+                if drain_controller is not None and drain_controller.engaged:
+                    self._feed.final(done_bytes=drain_controller.bytes_written, kind="extract")
+                elif overlap_unrar is None or not overlap_unrar.started:
+                    return
+                if not self._drain_engaged_ts:
+                    self._drain_engaged_ts = time.monotonic()
+
+            if use_archive_events:
+                try:
+                    from ..core.archive_events import ArchiveEvents
+                    from ..core.drain_controller import DrainController
+                    from ..core.overlapped_unrar import OverlappedUnrar
+                    from ..core.overlapped_7z import Overlapped7z
+                    target = Path(self._config.postprocess.extract_dir) / release_title
+                    _ou_box = {}
+                    def _extract_progress(_n, _name=""):
+                        self._feed.final(done_bytes=_n, total_bytes=_ou_box["ou"].unpacked_seen, kind="extract")
+
+                    if vols7:
+                        required_names = set(vols7)
+                        required = {i for i, name in enumerate(_nzb_names)
+                                    if Path(name).name in required_names}
+                        _ou_box["ou"] = Overlapped7z(
+                            target, PostProcessor._get_bundled_tools_dir() / "7z.dll", vols7,
+                            password=nzb_password, on_progress=_extract_progress)
+                    else:
+                        drain_controller = DrainController(
+                            target, password=nzb_password, volume_order=rar_order or None)
+                        required = set(rar_order)
+                        if rar_order:
+                            _ou_box["ou"] = OverlappedUnrar(
+                                target, password=nzb_password, expected_names=_nzb_names,
+                                on_progress=_extract_progress)
+                        else:
+                            # Opaque names: ignore known companions and recovery files.
+                            from ..core.overlapped_unrar import is_companion
+                            required = {f.index for f in overview.files if not is_companion(f.filename)}
+                    if _ou_box and _ou_box["ou"].eligible:
+                        overlap_unrar = _ou_box["ou"]
+                    if drain_controller is not None or overlap_unrar is not None:
+                        if use_mp:
+                            from ..core.mp_engine import CompletedChannel
+                            drain_completed = CompletedChannel(progress=False)
+                        archive_events = ArchiveEvents(
+                            required, drain_controller, overlap_unrar, channel=drain_completed,
+                            should_stop=lambda: self._stop_requested, on_progress=_archive_progress)
+                        logger.info("[ARCHIVE] %d required volumes, priority %s", len(required), first_files[:3])
+                except Exception:
+                    logger.exception("[ARCHIVE] setup failed, using regular extraction")
+                    if drain_completed is not None:
+                        drain_completed.close()
+                    drain_completed = drain_controller = overlap_unrar = archive_events = None
+
+            def _finish_archives(success):
+                nonlocal archive_ok, drain_result, unrar_overlap_ok
+                if archive_events is None:
+                    return
+                archive_ok = archive_events.finish(success and not self._stop_requested)
+                if not archive_ok:
+                    self._dl_clean = self._dl_payload_clean = False
+                    self._feed.final_reset()
+                if drain_controller is not None:
+                    try:
+                        drain_result = drain_controller.finish(download_ok=archive_ok)
+                        logger.info("[DRAIN] finish ok=%s %s", drain_result.ok, drain_result.reason)
+                        if drain_result.ok and self._drain_engaged_ts:
+                            self._final_kind = "fluxtendu"
+                            self._final_s = max(0.0, time.monotonic() - self._drain_engaged_ts)
+                    except Exception:
+                        drain_controller.request_abort("finalization failed")
+                        logger.exception("[DRAIN] finalization failed")
+                if overlap_unrar is not None:
+                    try:
+                        free = not (drain_controller and drain_controller.engaged)
+                        if free and archive_ok and not self._stop_requested:
+                            overlap_unrar.start_if_ready()
+                            if overlap_unrar.started:
+                                self._queue_info_var.set("Extracting...")
+                        result = overlap_unrar.finish(
+                            download_ok=bool(archive_ok and free and not self._stop_requested),
+                            should_stop=lambda: self._stop_requested)
+                        unrar_overlap_ok = bool(result.ok and free and archive_ok)
+                        logger.info("[ARCHIVE] finish ok=%s %s", result.ok, result.reason)
+                        if unrar_overlap_ok:
+                            self._final_kind = "fluxtendu"
+                            self._final_s = max(0.0, time.monotonic() - overlap_unrar.started_at)
+                    except Exception:
+                        overlap_unrar.abort()
+                        logger.exception("[ARCHIVE] finalization failed")
+
+            if use_mp:
                 from ..core.mp_engine import download_multiprocess
                 from ..core.turbo_engine_v2 import TurboStatsV2
 
                 def _mp_progress(agg):
                     try:
+                        import time as _t
+                        _b = int(agg.get("bytes_downloaded", 0) or 0)
+                        # Children set their 'clean' slot just before exiting; the
+                        # final aggregate after the last child exit carries it.
+                        self._dl_clean = bool(agg.get("clean", 0))
+                        self._dl_payload_clean = bool(agg.get("payload_clean", 0))
+                        if self._mp_last_agg is None:
+                            self._feed.queue_caps(agg.get("raw_queue_size", 0), agg.get("write_queue_size", 0))
+                            if "processes" in agg:
+                                self._say("log.worker_limits", workers=agg["processes"],
+                                          floor=agg["min_connections"], cap=mp_server_config.connections,
+                                          decode=agg["decoder_threads"], write=agg["writer_threads"])
+                        self._mp_last_agg = agg
+                        set_spool_pressure(agg.get("spool_pressure_pct", 0))
+                        if _b > self._dl_last_bytes:
+                            self._dl_last_bytes = _b
+                            self._dl_last_inc_ts = _t.monotonic()
                         st = TurboStatsV2()
                         st.bytes_downloaded = agg.get("bytes_downloaded", 0)
                         st.bytes_written = agg.get("bytes_downloaded", 0)
@@ -1098,15 +1605,9 @@ class DLERApp:
                         self._state.queue_raw = agg.get("raw_queue", 0)
                         self._state.queue_write = agg.get("write_queue", 0)
                     except Exception:
-                        pass
+                        logger.exception("[MP] could not display worker progress")
 
-                # CRITICAL: in MP mode the main engine does NOT download — but
-                # _init_engine() already opened a full set of connections on it.
-                # Those idle connections still count against the provider's
-                # per-account cap, leaving no budget for the child processes
-                # (main 100 + children ~100 > 100 cap → children are refused and
-                # the download stalls / freezes). Release them so the children
-                # own the entire connection budget.
+                # Release any sockets retained from a previous local transfer.
                 mp_server_config = self._turbo_engine.server_config
                 mp_output_dir = self._turbo_engine.output_dir
                 try:
@@ -1118,25 +1619,175 @@ class DLERApp:
                 # Stop handle so the STOP button can terminate the child processes.
                 import multiprocessing as _mp
                 self._mp_stop_event = _mp.get_context("spawn").Event()
-                success = download_multiprocess(
-                    nzb_path,
-                    mp_server_config,
-                    mp_output_dir,
-                    num_processes=getattr(self._config.turbo, "num_processes", 0),
-                    turbo_kwargs={
-                        "pipeline_depth": self._config.turbo.pipeline_depth,
-                        "writer_threads": self._config.turbo.writer_threads,
-                        "write_through": self._config.turbo.write_through,
-                        "use_adaptive_pipeline": self._config.turbo.use_adaptive_pipeline,
-                        "max_pipeline_depth": self._config.turbo.max_pipeline_depth,
-                    },
-                    progress_cb=_mp_progress,
-                    stop_event=self._mp_stop_event,
-                )
+                # Pause handle: the Pause button sets it, the workers suspend reception.
+                self._mp_pause_event = _mp.get_context("spawn").Event()
+                self._is_paused = False
+                if self._stop_requested:
+                    self._mp_stop_event = self._mp_pause_event = None
+                    if drain_completed is not None:
+                        drain_completed.close()
+                    return
+
+                if direct_to_destination and direct_final_dir is not None:
+                    try:
+                        from ..core.mp_engine import CompletedChannel
+                        from ..core.stream_relocate import StreamRelocator, RelocationDriver
+                        drain_completed = CompletedChannel()
+                        reloc_driver = RelocationDriver(
+                            StreamRelocator(direct_final_dir,
+                                            on_progress=lambda _n: self._feed.final(done_bytes=_n, kind="move")),
+                            channel=drain_completed)
+                        reloc_driver.start()
+                        logger.info(f"[RELOC] overlapped relocation armed (target: {direct_final_dir})")
+                    except Exception as e:
+                        logger.warning(f"[RELOC] setup failed -> post-download relocation ({e})")
+                        reloc_driver = None
+                        drain_completed = None
+
+                if archive_events is not None:
+                    archive_events.start()
+
+                # Default so the finally below is safe even if the call raises
+                # (the original exception then propagates to the outer handler).
+                success = False
+                # While the transfer runs, the extraction / relocation writers
+                # of THIS process issue small requests so they never starve the
+                # scratch disk (same RAID driver); see unbuffered_writer.
+                set_download_active(True)
+                try:
+                    success = download_multiprocess(
+                        nzb_path,
+                        mp_server_config,
+                        mp_output_dir,
+                        num_processes=getattr(self._config.turbo, "num_processes", 0),
+                        turbo_kwargs={
+                            **self._config.turbo.engine_kwargs(),
+                            "hide_incomplete": overlap_unrar is not None,
+                            "first_files": first_files,
+                            **self._config.turbo.spool_kwargs(),
+                        },
+                        files_meta=[(f.index, f.total_bytes) for f in overview.files if f.segment_count],
+                        progress_cb=_mp_progress,
+                        stop_event=self._mp_stop_event,
+                        completed=drain_completed,
+                        pause_event=self._mp_pause_event,
+                    )
+                finally:
+                    # The worker processes are gone: nothing is left to signal,
+                    # and a Stop pressed from now on must not touch this event.
+                    self._mp_stop_event = None
+                    set_download_active(False)      # extraction may use full-size requests now
+                    # The download itself ends HERE: what follows (drain / relocation
+                    # catch-up) is final-write time, not download time.
+                    dl_end_time = time.time()
+                    self._feed.receive_done()
+                    try:
+                        from ..core.mp_engine import spool_report
+                        logger.info(f"[MP] download phase {dl_end_time - start_time:.1f}s; "
+                                    + spool_report(getattr(self, "_mp_last_agg", None) or {}))
+                    except Exception:
+                        pass
+                    # Stop and join the poll thread, then finalize the drain.
+                    _finish_archives(success)
+                    if reloc_driver is not None:
+                        try:
+                            if success and self._dl_clean and not self._stop_requested:
+                                self._queue_info_var.set("Relocating to destination...")
+                            reloc_result = reloc_driver.finish(
+                                clean=bool(success and self._dl_clean and not self._stop_requested),
+                                should_stop=lambda: self._stop_requested)
+                            logger.info(f"[RELOC] finish -> ok={reloc_result.ok} "
+                                        f"reason={reloc_result.reason!r}")
+                        except Exception as e:
+                            logger.warning(f"[RELOC] finish raised -> post-download relocation ({e})")
+                            try:
+                                reloc_driver.abort(str(e))
+                            except Exception:
+                                pass
+                            reloc_result = None
+                    # Always release the completion channel.
+                    if drain_completed is not None and hasattr(drain_completed, "close"):
+                        try:
+                            drain_completed.close()
+                        except Exception:
+                            pass
+
                 self._mp_stop_event = None
+                self._mp_pause_event = None
             else:
-                success = self._turbo_engine.download_nzb(nzb_path)
-            elapsed = time.time() - start_time
+                # Single-process engine: same overlapped relocation, fed by the
+                # engine's callbacks directly (no pipe needed).
+                _eng = self._turbo_engine
+                _eng.first_files = first_files
+                _eng.hide_incomplete = overlap_unrar is not None
+                if archive_events is not None:
+                    archive_events.start()
+                    _eng.on_file_issue = archive_events.issue
+                    _eng.on_file_closed = archive_events.closed
+                _prev_tag_hook = getattr(_eng, "on_volume_tagged", None)
+                if direct_to_destination and direct_final_dir is not None:
+                    try:
+                        from ..core.stream_relocate import StreamRelocator, RelocationDriver
+                        _relocator = StreamRelocator(
+                            direct_final_dir,
+                            on_progress=lambda _n: self._feed.final(done_bytes=_n, kind="move"))
+                        reloc_driver = RelocationDriver(_relocator)
+                        _eng.on_file_prepared = _relocator.file_prepared
+                        _eng.on_file_progress = _relocator.file_progress
+                        _eng.on_volume_tagged = _relocator.file_done
+                        reloc_driver.start()
+                        logger.info(f"[RELOC] overlapped relocation armed (target: {direct_final_dir})")
+                    except Exception as e:
+                        logger.warning(f"[RELOC] setup failed -> post-download relocation ({e})")
+                        reloc_driver = None
+                success = False
+                set_download_active(True)
+                try:
+                    success = self._turbo_engine.download_nzb(nzb_path, overview=overview)
+                    self._dl_clean = bool(success and _eng.download_clean)
+                    self._dl_payload_clean = bool(success and _eng.payload_clean)
+                    self._dl_last_bytes = _eng._stats.bytes_downloaded
+                    if _eng.t_first_article:
+                        logger.info("[FLOW] XML +0..%.3fs, first auth +%.3fs, last auth +%.3fs, "
+                                    "first BODY +%.3fs, first article +%.3fs, last article +%.3fs, "
+                                    "files closed +%.3fs",
+                                    parse_end - parse_start, _eng.t_first_connected - parse_start,
+                                    _eng.t_connected - parse_start, _eng.t_first_body - parse_start,
+                                    _eng.t_first_article - parse_start, _eng.t_last_article - parse_start,
+                                    _eng.t_files_closed - parse_start)
+                finally:
+                    set_download_active(False)
+                    dl_end_time = time.time()
+                    self._feed.receive_done()
+                    # The engine instance is reused: never leave this download's hooks on it.
+                    _eng.on_file_prepared = None
+                    _eng.on_file_progress = None
+                    _eng.on_volume_tagged = _prev_tag_hook
+                    _eng.on_file_issue = _eng.on_file_closed = None
+                    _eng.first_files = []
+                    _eng.hide_incomplete = False
+                    _finish_archives(success)
+                    if reloc_driver is not None:
+                        try:
+                            if success and self._dl_clean and not self._stop_requested:
+                                self._queue_info_var.set("Relocating to destination...")
+                            reloc_result = reloc_driver.finish(
+                                clean=bool(success and self._dl_clean and not self._stop_requested),
+                                should_stop=lambda: self._stop_requested)
+                            logger.info(f"[RELOC] finish -> ok={reloc_result.ok} "
+                                        f"reason={reloc_result.reason!r}")
+                        except Exception as e:
+                            logger.warning(f"[RELOC] finish raised -> post-download relocation ({e})")
+                            try:
+                                reloc_driver.abort(str(e))
+                            except Exception:
+                                pass
+                            reloc_result = None
+            elapsed = dl_end_time - start_time
+            last_article = ((self._mp_last_agg or {}).get("last_article_ms", 0) / 1000
+                            if use_mp else _eng.t_last_article)
+            if start_time <= last_article <= dl_end_time:
+                self._dl_last_inc_ts = self._dl_start_ts + (last_article - start_time)
 
             # User pressed STOP during the download → do NOT start post-processing
             # (which would otherwise kick off PAR2 repair on the partial download).
@@ -1154,7 +1805,7 @@ class DLERApp:
                 # did the downloading); the real totals are already aggregated into
                 # self._state by _mp_progress/_on_progress, so don't overwrite them
                 # with the main engine's zeros (that produced "0.00 GB ... 0.0 MB/s").
-                if self._turbo_engine and not used_multiprocess:
+                if self._turbo_engine and not use_mp:
                     final_stats = self._turbo_engine._stats
                     self._state.downloaded_bytes = final_stats.bytes_written
                     self._state.segments_done = final_stats.segments_written
@@ -1171,17 +1822,42 @@ class DLERApp:
 
                 # Log download completion
                 size_gb = self._state.downloaded_bytes / (1024 * 1024 * 1024)
-                self._log(f"Download complete: {size_gb:.2f} GB in {elapsed:.0f}s ({avg_speed:.1f} MB/s)", "success")
+                self._say("log.received", "success", size=self._view.tr.size(self._state.downloaded_bytes),
+                          time=self._view.tr.duration(elapsed),
+                          rate=self._view.tr.rate(avg_speed * 1024 * 1024))
 
                 # Force immediate UI update on main thread
                 self._master.after(0, self._force_100_percent)
+
+                # === DIRECT FAST-PATH RELOCATE: scratch -> final ===
+                # For non-archive ("direct-to-destination") releases the media
+                # file was downloaded to a fast scratch subfolder. Relocate
+                # every file to the final dir using the unbuffered sequential
+                # writer (~295 MB/s vs ~120 buffered). Mode-agnostic: runs for
+                # BOTH MP and single-process direct downloads (gated only on
+                # direct_to_destination). After this, post-processing must use
+                # direct_final_dir — the files now live there. NEVER loses
+                # data: on any unbuffered failure it falls back to shutil.copy2,
+                # so the file always ends up at the destination.
+                if direct_to_destination and direct_scratch_dir is not None \
+                        and direct_final_dir is not None and direct_scratch_dir.exists():
+                    # Overlapped relocation already done during the download, or
+                    # relocate now (PAR2 on the scratch disk first if the download
+                    # was not proven clean). Post-processing then reads from the destination.
+                    download_dir, _direct_verified, _direct_repaired = \
+                        self._relocate_direct_release(direct_scratch_dir, direct_final_dir,
+                                                      reloc_result)
+                    if _direct_verified:
+                        self._dl_clean = True      # payload verified: PP must not re-run PAR2
+                    direct_par2_repaired = _direct_repaired
+                    self._prior_par2_repaired = bool(_direct_repaired)
 
                 # === WAIT FOR STREAMING EXTRACTIONS ===
                 streaming_extracted_files = 0
                 remaining_archives = []
 
                 if streaming_extractor:
-                    self._log("Waiting for streaming extractions...", "info")
+                    self._say("log.stream_wait", "info")
                     self._queue_info_var.set("Finishing extractions...")
 
                     # Wait for pending extractions (max 5 minutes)
@@ -1196,7 +1872,7 @@ class DLERApp:
                         success_count = sum(1 for _, ok, _ in completed if ok)
                         logger.info(f"Streaming extraction: {success_count}/{len(completed)} sets extracted, {streaming_extracted_files} files")
                         if success_count > 0:
-                            self._log(f"Streaming: {streaming_extracted_files} files from {success_count} archive(s)", "success")
+                            self._say("log.stream_done", "success", files=streaming_extracted_files, archives=success_count)
 
                     if remaining_archives:
                         logger.info(f"Remaining archives for post-processing: {len(remaining_archives)}")
@@ -1222,27 +1898,147 @@ class DLERApp:
                             verified, _, msg = early_par2_result
                             logger.info(f"Early PAR2 result available: verified={verified}, {msg}")
                             if not verified:
-                                self._log("PAR2: Repair needed", "warning")
+                                self._say("log.par2_needed", "warning")
 
                     # Determine if we should skip extraction (streaming handled it)
                     should_skip_extraction = (streaming_extracted_files > 0 and not remaining_archives)
+                    # Path the streaming layer wrote to (StreamingExtractor by default).
+                    streaming_path = (
+                        Path(self._config.postprocess.extract_dir) / release_title
+                        if should_skip_extraction else None
+                    )
 
+                    # === FLUX-TENDU ROUTER FINALIZE ===
+                    # If the Router engaged and produced the full CRC-verified
+                    # output, the inner file(s) are ALREADY in the destination — skip
+                    # the normal extraction. finalize() returns False on any
+                    # non-streamable/abort case, in which case we fall through to the
+                    # existing logic UNCHANGED (the Router never deleted the
+                    # downloaded RAR volumes, so the proven UnRAR/7z path re-extracts
+                    # correctly). Fully guarded: a Router error can never break PP.
+                    if router is not None:
+                        router_ok = False
+                        try:
+                            router_ok = router.finalize()
+                        except Exception as e:
+                            logger.warning(f"[STREAM] Router finalize raised -> fallback ({e})")
+                            router_ok = False
+
+                        if router_ok:
+                            should_skip_extraction = True
+                            streaming_path = router.extract_dir
+                            self._say("log.direct_written", "success")
+                            logger.info(
+                                f"[STREAM] Router finalized OK -> skipping extraction "
+                                f"(files already in {router.extract_dir})"
+                            )
+                        elif router_owns:
+                            # Router engaged then aborted mid-stream: it already
+                            # deleted its partial outputs. The downloaded RAR volumes
+                            # are still on disk, so run the FULL post-download
+                            # extraction (do not skip) from the proven path.
+                            should_skip_extraction = False
+                            streaming_path = None
+                            self._say("log.direct_aborted", "warning")
+                            logger.info(
+                                "[STREAM] Router engaged then aborted -> full re-extraction "
+                                "from downloaded volumes"
+                            )
+
+                    # === FLUX-TENDU MP DRAIN FINALIZE ===
+                    # MP-only. If the DrainController engaged AND finished ok, the
+                    # inner file is already at the destination (CRC-verified) -> skip extraction.
+                    # ANY other outcome (disengaged / aborted / not-ok / drain
+                    # disabled) leaves should_skip_extraction / streaming_path at
+                    # the value the StreamingExtractor logic above computed, so the
+                    # existing MP post-download extraction runs EXACTLY as today.
+                    # Fully guarded — a drain error can never break PP.
+                    if drain_controller is not None:
+                        try:
+                            new_skip, drain_owned = drain_finalize_decision(
+                                drain_result, should_skip_extraction, streaming_path
+                            )
+                            if drain_owned:
+                                should_skip_extraction = True
+                                streaming_path = drain_controller.extract_dir
+                                self._say("log.direct_written", "success")
+                                logger.info(
+                                    f"[DRAIN] engaged+ok -> skipping extraction "
+                                    f"(file already in {drain_controller.extract_dir})"
+                                )
+                            else:
+                                should_skip_extraction = new_skip
+                                logger.info(
+                                    "[DRAIN] not engaged-ok -> existing MP extraction path "
+                                    f"(skip={should_skip_extraction})"
+                                )
+                        except Exception as e:
+                            logger.warning(f"[DRAIN] finalize decision raised -> MP fallback ({e})")
+
+                    # === UNRAR OVERLAPPED EXTRACTION FINALIZE ===
+                    # Complete, checksummed output already at the destination.
+                    if unrar_overlap_ok and overlap_unrar is not None:
+                        should_skip_extraction = True
+                        streaming_path = overlap_unrar.extract_dir
+                        self._say("log.extracted_during", "success")
+                        logger.info(f"[UNRAR-OVERLAP] ok -> skipping extraction "
+                                    f"(files already in {overlap_unrar.extract_dir})")
+
+                    if not archive_ok:
+                        should_skip_extraction = False
+                        early_par2_result = None
                     if should_skip_extraction:
-                        self._log("All archives extracted during download!", "success")
+                        self._say("log.all_extracted_during", "success")
                         logger.info("Streaming extraction handled all archives, skipping post-processing extraction")
 
-                    self._log("Post-processing started...", "info")
+                    if not should_skip_extraction:
+                        # Whatever wrote to the destination during the download did
+                        # not finish the job: the regular extraction starts from zero.
+                        self._feed.final_reset()
+                    self._say("log.pp_started", "info")
                     logger.info("Starting post-processing...")
+                    # PAR2 is redundant when the transfer itself proved the data
+                    # intact (all yEnc CRCs OK), or when flux-tendu already
+                    # CRC-verified the extracted inner file against the RAR header.
+                    _drain_verified = bool((getattr(drain_result, "engaged", False)
+                                            and getattr(drain_result, "ok", False))
+                                           or unrar_overlap_ok)
+                    # ... or when the only missing articles belong to PAR2
+                    # recovery volumes (archive releases: the volumes stay on
+                    # the scratch disk and are deleted with it).
+                    try:                        # the quick check reads the PAR2 index: it must be one of the files
+                        from ..core.turbo_engine_v2 import is_recovery_volume as _is_vol
+                        _has_index = any(str(n).lower().endswith(".par2") and not _is_vol(str(n))
+                                         for n in (getattr(metadata, "filenames", None) or []))
+                    except Exception:
+                        _has_index = False
+                    _payload_ok = bool(getattr(self, "_dl_payload_clean", False) and _has_index
+                                       and not direct_to_destination)
+                    _agg = getattr(self, "_mp_last_agg", None) or {}
+                    _st = getattr(self._turbo_engine, "_stats", None)
+                    logger.info(
+                        f"[PAR2] download_clean={self._dl_clean} payload_clean={_payload_ok} "
+                        f"drain_verified={_drain_verified} "
+                        f"missing={_agg.get('missing', getattr(_st, 'missing', 0))} "
+                        f"(in recovery volumes: {_agg.get('missing_recovery', getattr(_st, 'missing_recovery', 0))}) "
+                        f"errors={_agg.get('errors', getattr(_st, 'errors', 0))}")
                     self._run_post_processing(
-                        nzb_path,
+                        nzb_path, nzb_metadata=metadata,
                         early_par2_result=early_par2_result,
                         download_size=self._state.downloaded_bytes,
                         download_duration=elapsed,
                         direct_to_destination=direct_to_destination,
                         actual_download_dir=download_dir,
                         skip_extraction=should_skip_extraction,
-                        streaming_extract_path=Path(self._config.postprocess.extract_dir) / release_title if should_skip_extraction else None
+                        streaming_extract_path=streaming_path if should_skip_extraction else None,
+                        download_clean=bool(archive_ok and (self._dl_clean or _drain_verified or _payload_ok))
                     )
+                    # A repair done on the scratch disk (direct path) still counts.
+                    if direct_par2_repaired and self._last_pp_result is not None:
+                        try:
+                            self._last_pp_result.par2_repaired = True
+                        except Exception:
+                            pass
                     logger.info("Post-processing finished")
                 else:
                     logger.info("Post-processing disabled or no config")
@@ -1250,41 +2046,100 @@ class DLERApp:
                 # Download incomplete - but we can try PAR2 repair!
                 logger.warning("Download returned False - attempting PAR2 repair...")
                 self._queue_info_var.set("Download incomplete - trying PAR2 repair...")
-                self._log("Download incomplete - attempting PAR2 repair", "warning")
+                self._say("log.incomplete", "warning")
 
+                from ..core import failure_codes as _fc
+                _agg = getattr(self, "_mp_last_agg", None) or {}
+                _refused = (_agg.get("connect_failed", 0) > 0 if use_mp
+                            else bool(getattr(self._turbo_engine, "connect_failed", False)))
+                _server = (not self._stop_requested and _fc.classify_download_failure(
+                    self._dl_last_bytes, _refused) == _fc.SERVER)
+                if _server:
+                    # Not one article: connection or credentials refused. There
+                    # is nothing to repair; say so instead of a PAR2 error.
+                    from . import model as _m
+                    _msg = "No article received: the server refused the connection or the credentials"
+                    logger.error(f"[SERVER] {_msg}")
+                    self._say("log.server_refused", "error")
+                    self._finish_release("failed", _m.Failure(_m.F_SERVER, _msg), message=_msg)
                 # Still attempt post-processing with PAR2 repair
-                if self._config and self._config.postprocess.enabled:
+                elif self._config and self._config.postprocess.enabled:
                     # Get downloaded bytes for logging
-                    downloaded_bytes = 0
-                    if self._turbo_engine and self._turbo_engine._stats:
-                        downloaded_bytes = self._turbo_engine._stats.bytes_written
-                        segments_ok = self._turbo_engine._stats.segments_written
-                        segments_total = self._turbo_engine._stats.segments_total
-                        success_rate = segments_ok / max(1, segments_total) * 100
-                        logger.info(f"[INCOMPLETE] Downloaded {segments_ok}/{segments_total} segments ({success_rate:.1f}%)")
-                        logger.info(f"[INCOMPLETE] {downloaded_bytes / (1024**2):.1f} MB downloaded, attempting repair...")
+                    if use_mp:
+                        downloaded_bytes = _agg.get("bytes_downloaded", 0)
+                        segments_ok = _agg.get("segments_written", 0)
+                        segments_total = _agg.get("segments_total", 0)
+                    else:
+                        downloaded_bytes = _eng._stats.bytes_written
+                        segments_ok = _eng._stats.segments_written
+                        segments_total = _eng._stats.segments_total
+                    logger.info("[INCOMPLETE] %d/%d segments, %.1f MB, attempting repair",
+                                segments_ok, segments_total, downloaded_bytes / 1048576)
 
-                    # Attempt disk-based PAR2 repair
-                    logger.info("[INCOMPLETE] Attempting disk-based PAR2 repair...")
-                    self._run_post_processing(
-                        nzb_path,
-                        early_par2_result=(False, False, "Download incomplete"),
-                        download_size=downloaded_bytes,
-                        download_duration=elapsed,
-                        direct_to_destination=direct_to_destination,
-                        actual_download_dir=download_dir
-                    )
+                    if direct_to_destination and direct_scratch_dir is not None \
+                            and direct_final_dir is not None and direct_scratch_dir.exists():
+                        # Direct release: repair on the scratch disk, THEN relocate
+                        # (the files used to stay on the scratch disk, where the
+                        # next download's purge would delete them).
+                        logger.info("[INCOMPLETE] PAR2 on scratch, then relocation...")
+                        self._dl_clean = False
+                        download_dir, _direct_verified, _direct_repaired = \
+                            self._relocate_direct_release(direct_scratch_dir, direct_final_dir, None)
+                        self._prior_par2_repaired = bool(_direct_repaired)
+                        self._run_post_processing(
+                            nzb_path, nzb_metadata=metadata,
+                            download_size=downloaded_bytes,
+                            download_duration=elapsed,
+                            direct_to_destination=True,
+                            actual_download_dir=download_dir,
+                            download_clean=bool(_direct_verified)
+                        )
+                        if _direct_repaired and self._last_pp_result is not None:
+                            try:
+                                self._last_pp_result.par2_repaired = True
+                            except Exception:
+                                pass
+                    else:
+                        # Attempt disk-based PAR2 repair
+                        logger.info("[INCOMPLETE] Attempting disk-based PAR2 repair...")
+                        self._run_post_processing(
+                            nzb_path, nzb_metadata=metadata,
+                            early_par2_result=(False, False, "Download incomplete"),
+                            download_size=downloaded_bytes,
+                            download_duration=elapsed,
+                            direct_to_destination=direct_to_destination,
+                            actual_download_dir=download_dir
+                        )
                 else:
                     # Post-processing disabled - just show warning
                     self._master.after(100, lambda: self._show_warning(
-                        "Incomplete Download",
-                        "Download was incomplete and post-processing is disabled.\n\n"
-                        "Enable post-processing to attempt PAR2 repair."
-                    ))
+                        self._tr("msg.incomplete.title"), self._tr("msg.incomplete.text")))
 
             # Automation: post-process script hook (fires once per download attempt).
             try:
                 pp = self._last_pp_result
+                import time as _t
+                final_end_ts = _t.monotonic()
+                download_write_s = max(0.0, self._dl_last_inc_ts - self._dl_start_ts)
+                total_s = max(0.0, final_end_ts - self._dl_start_ts) if self._dl_start_ts else 0.0
+                # Resolve the final phase: relocation/fluxtendu set on self, else pp extraction.
+                final_kind = self._final_kind or (getattr(pp, "final_kind", "") if pp else "")
+                if final_kind == "extraction" and pp is not None:
+                    final_bytes = getattr(pp, "final_write_bytes", 0)
+                    final_s = getattr(pp, "final_write_s", 0.0)
+                elif final_kind == "fluxtendu":
+                    final_bytes = int(getattr(pp, "extracted_bytes", 0) if pp else 0)
+                    final_s = self._final_s
+                elif final_kind == "relocation":
+                    final_bytes = self._final_bytes
+                    final_s = self._final_s
+                else:
+                    final_bytes, final_s = 0, 0.0
+                import sys as _sys
+                freethreaded = not _sys._is_gil_enabled()
+                from ..core.timing_metrics import build_timing
+                _tm = build_timing(self._state.downloaded_bytes, download_write_s,
+                                   final_kind, final_bytes, final_s, total_s)
                 self._fire_post_script(self._build_script_context(
                     release=release_title,
                     nzb=nzb_path,
@@ -1294,11 +2149,23 @@ class DLERApp:
                     repaired=(getattr(pp, "par2_repaired", False) if pp else False),
                     files_extracted=(getattr(pp, "files_extracted", 0) if pp else 0),
                     download_bytes=self._state.downloaded_bytes,
-                    duration_s=elapsed,
+                    duration_s=download_write_s,           # tight download window (was `elapsed`)
                     segments_done=self._state.segments_done,
                     segments_total=(self._state.segments_total or getattr(self._state, "nzb_segments_total", 0)),
                     connections=self._config.server.connections,
-                    num_processes=(self._config.turbo.num_processes if self._config.turbo.use_multiprocess else 1),
+                    num_processes=(self._mp_last_agg or {}).get("processes", 1),
+                    # Real drain mode: engaged + ok means the inner file was
+                    # streamed to the destination by the overlapped demux; aborted means it
+                    # engaged then bailed (PAR2/CRC) and the extractor ran instead.
+                    drain_engaged=bool((getattr(drain_result, "engaged", False)
+                                        and getattr(drain_result, "ok", False))
+                                       or unrar_overlap_ok),
+                    drain_aborted=bool(drain_controller is not None
+                                       and getattr(drain_controller, "aborted", False)),
+                    dl_mbps=_tm["dl_mbps"], dl_s=_tm["dl_s"],
+                    final_mbps=_tm["final_mbps"], final_s=_tm["final_s"],
+                    final_kind=_tm["final_kind"], final_bytes=_tm["final_bytes"],
+                    total_s=_tm["total_s"], freethreaded=freethreaded,
                 ))
             except Exception as e:
                 logger.warning(f"[POST-SCRIPT] hook error: {e}")
@@ -1306,12 +2173,26 @@ class DLERApp:
         except Exception as e:
             logger.error(f"Download error: {e}")
             self._queue_info_var.set(f"Error: {e}")
-            self._log(f"Error: {e}", "error")
+            self._say("log.error", "error", error=e)
         finally:
+            # Every release ends with an outcome, whatever path it took.
+            try:
+                if self._feed.active:
+                    from . import model as _m
+                    if self._stop_requested:
+                        self._finish_release("stopped", _m.Failure(_m.F_STOPPED))
+                    elif locals().get("success"):
+                        self._finish_release("done")
+                    else:
+                        self._finish_release("failed", _m.Failure("", self._journal_last[1]),
+                                             message=self._journal_last[1])
+            except Exception:
+                pass
             self._state.is_downloading = False
             self._state.current_file = ""
             self._update_queue_info()
-            self._master.after(500, self._start_next_download)
+            # Next queued NZB starts right away (was a fixed 500 ms pause).
+            self._master.after(0, self._start_next_download)
 
     def _run_post_processing(
         self,
@@ -1322,10 +2203,15 @@ class DLERApp:
         direct_to_destination: bool = False,
         actual_download_dir: Optional[Path] = None,
         skip_extraction: bool = False,
-        streaming_extract_path: Optional[Path] = None
+        streaming_extract_path: Optional[Path] = None,
+        download_clean: bool = False,
+        nzb_metadata=None,
     ) -> None:
         """
         Run PAR2 verification and extraction.
+
+        download_clean: the transfer was proven intact, so the PAR2 pass can be
+        skipped when all protected files are present (see PostProcessor.process).
 
         Args:
             nzb_path: Path to NZB file
@@ -1353,6 +2239,7 @@ class DLERApp:
                 logger.info(f"DIRECT-TO-DESTINATION mode: files already at {download_dir}")
 
             # Smooth progress animation state
+            pp_bytes_seen = [False]      # the extraction reports real bytes (UnRAR path)
             pp_current_progress = [0.0]  # Use list for mutable closure
             pp_target_progress = [0.0]
             pp_animation_id = [None]
@@ -1383,6 +2270,11 @@ class DLERApp:
 
             def progress_callback(msg: str, percent: float):
                 """Handle progress updates from post-processor."""
+                try:                                    # new interface: extraction after reception
+                    if "extract" in str(msg).lower() and percent >= 0 and not pp_bytes_seen[0]:
+                        self._feed.final(percent=max(0.0, min(100.0, (percent - 50.0) * 2.5)), kind="extract")
+                except Exception:
+                    pass
                 def update_ui():
                     self._queue_info_var.set(f"PP: {msg}")
                     if percent >= 0:
@@ -1426,6 +2318,9 @@ class DLERApp:
                 on_progress=progress_callback
             )
 
+            # par2cmdline-turbo: 0 = tuned for the machine and the release (par2_runner.tune_par2)
+            processor.par2_threads = getattr(self._config.postprocess, "par2_threads", 0)
+            processor.par2_memory_mb = getattr(self._config.postprocess, "par2_memory_mb", 0)
             logger.info(f"PostProcessor created. PAR2={processor.par2_path}, 7z={processor.sevenzip_path}")
             logger.info(f"Calling processor.process(direct_to_destination={direct_to_destination}, skip_extraction={skip_extraction})...")
 
@@ -1436,14 +2331,38 @@ class DLERApp:
                 logger.info("[STOP] Skipping post-processing (stop requested)")
                 return None
 
+            # New interface: the PAR2 pass as it runs, and the bytes really
+            # written by the extraction (rate, curve, time left).
+            processor.par2_event_cb = self._feed.par2_event
+
+            def _extract_bytes(_done: int, _total: int) -> None:
+                pp_bytes_seen[0] = True
+                self._feed.final(done_bytes=_done, total_bytes=_total, kind="extract")
+            processor.extract_bytes_cb = _extract_bytes
+
             # Pass early PAR2 result to skip re-verification if already done
             result = processor.process(
                 nzb_path,
                 early_par2_result=early_par2_result,
                 direct_to_destination=direct_to_destination,
-                skip_extraction=skip_extraction
+                skip_extraction=skip_extraction,
+                download_clean=download_clean,
+                nzb_metadata=nzb_metadata,
             )
             self._last_pp_result = result
+            try:                                        # new interface: what the verification did
+                from . import model as _m
+                if result.par2_repaired:
+                    self._feed.par2_state(_m.PAR2_REPAIRED, result.blocks_needed)
+                elif result.success and result.par2_verified:
+                    # a full pass ran (and found nothing) or the transfer had proved it all
+                    self._feed.par2_state(_m.PAR2_VERIFIED if getattr(processor, "last_par2", None) is not None
+                                          else _m.PAR2_NOT_NEEDED)
+                elif result.reason_code == "par2_unrepairable":
+                    self._feed.par2_state(_m.PAR2_IMPOSSIBLE,
+                                          max(0, result.blocks_needed - result.blocks_available))
+            except Exception:
+                pass
 
             # If streaming extraction handled files, update result path
             if skip_extraction and streaming_extract_path and streaming_extract_path.exists():
@@ -1467,28 +2386,49 @@ class DLERApp:
                     log_msg += " (PAR2 repaired)"
                 if result.extract_path:
                     log_msg += f" -> {result.extract_path.name}"
-                self._log(log_msg, "success")
+                self._say("log.completed_repaired" if result.par2_repaired else "log.completed", "success",
+                          count=result.files_extracted,
+                          dest=(f" → {result.extract_path.name}" if result.extract_path else ""))
 
-                # Show single completion summary with all metrics (if enabled)
-                if self._config and self._config.ui.show_completion_summary:
-                    self._show_completion_summary(result, download_size, download_duration)
+                # The end card of the window replaces the former summary popup.
+                _dest = result.extract_path or (actual_download_dir if direct_to_destination else None)
+                _repaired = bool(result.par2_repaired or getattr(self, "_prior_par2_repaired", False))
+                if _repaired and not result.par2_repaired:
+                    self._feed.par2_state(_m.PAR2_REPAIRED)
+                self._finish_release("repaired" if _repaired else "done",
+                                     files=result.files_extracted, dest=str(_dest or ""),
+                                     size=int(result.extracted_bytes or result.final_write_bytes or 0))
             else:
                 self._queue_info_var.set(f"PP Error: {result.message[:30]}")
                 logger.error(f"Post-processing failed: {result.message}")
-                self._log(f"Post-processing failed: {result.message}", "error")
-                # Show error details
-                self._master.after(100, lambda: self._show_warning(
-                    "Post-Processing Failed",
-                    f"{result.message}\n\nCheck the logs for more details."
-                ))
+                self._say("log.pp_failed", "error", message=result.message)
+                _kept, _kept_bytes = self._keep_failed_release(nzb_path.stem)
+                # The failure card of the window explains it (no popup).
+                from . import model as _m
+                if self._stop_requested or result.reason_code == "stopped":
+                    self._finish_release("stopped", _m.Failure(_m.F_STOPPED))
+                else:
+                    self._finish_release("failed", _m.Failure(
+                        result.reason_code or "", result.message,
+                        articles_done=self._state.segments_done,
+                        articles_total=(self._state.nzb_segments_total or self._state.segments_total),
+                        blocks_needed=result.blocks_needed, blocks_available=result.blocks_available,
+                        disk=result.disk, kept_dir=str(_kept or ""), kept_bytes=int(_kept_bytes or 0),
+                        dest_touched=bool(getattr(result, "dest_touched", False))),
+                        message=result.message)
 
         except ImportError as e:
             logger.warning(f"Post-processor not available: {e}")
             self._queue_info_var.set("Complete (no PP)")
         except Exception as e:
-            logger.error(f"Post-processing error: {e}")
+            logger.exception(f"Post-processing error: {e}")
             self._queue_info_var.set(f"PP Error: {str(e)[:30]}")
-            self._log(f"Post-processing error: {e}", "error")
+            self._say("log.pp_error", "error", error=e)
+            try:                                # never recorded as a success by the catch-all
+                from . import model as _m2
+                self._finish_release("failed", _m2.Failure("", str(e)), message=str(e))
+            except Exception:
+                pass
         finally:
             # Exit post-processing mode
             self._state.is_post_processing = False
@@ -1521,51 +2461,29 @@ class DLERApp:
                 server_config=server_config,
                 output_dir=output_dir,
                 download_threads=self._config.server.connections,
-                decoder_threads=self._config.turbo.decoder_threads or 0,
-                writer_threads=self._config.turbo.writer_threads or 8,
-                pipeline_depth=self._config.turbo.pipeline_depth or 20,
-                write_through=self._config.turbo.write_through,
                 on_progress=self._on_progress,
-                raw_queue_size=self._config.turbo.raw_queue_size,
-                write_queue_size=self._config.turbo.write_queue_size,
-                use_adaptive_pipeline=self._config.turbo.use_adaptive_pipeline,
-                min_connections=self._config.turbo.min_connections,
-                max_pipeline_depth=self._config.turbo.max_pipeline_depth,
+                **self._config.turbo.engine_kwargs(),
+                **self._config.turbo.spool_kwargs(),
             )
 
-            # In multiprocess mode the CHILD processes own the connections. The
-            # main engine must not pre-open any, or it consumes the provider's
-            # per-account connection budget and starves the children → the whole
-            # download stalls/freezes. So skip the main-engine connect in MP mode.
-            if getattr(self._config.turbo, "use_multiprocess", False):
-                self._queue_info_var.set("Multiprocess mode — starting workers...")
-                logger.info("[MP] Main engine left unconnected; child processes own the connection budget")
-            else:
-                conn_count = self._turbo_engine.connect()
-                self._state.connections_active = conn_count
-                self._state.connections_total = conn_count  # Use actual connected count
-                self._queue_info_var.set(f"Connected: {conn_count} connections")
-                self._log(f"Connected to {self._config.server.host} ({conn_count} connections)", "success")
+            # Opening sockets belongs to download_nzb, once the release is known.
+            self._state.connections_active = 0
+            self._state.connections_total = self._config.server.connections
 
         except Exception as e:
             logger.error(f"Init failed: {e}")
             self._turbo_engine = None
             self._queue_info_var.set(f"Connection failed")
-            self._log(f"Connection failed: {e}", "error")
+            self._say("log.connect_failed", "error", error=e)
 
-    def _parse_nzb_size(self, nzb_path: Path) -> None:
-        """Parse NZB size."""
+    def _parse_nzb_size(self, nzb_path: Path, overview=None) -> None:
+        """Publish the same counts used for scheduling and space checks."""
         try:
-            import xml.etree.ElementTree as ET
-            tree = ET.parse(nzb_path)
-            root = tree.getroot()
-            ns = {'nzb': 'http://www.newzbin.com/DTD/2003/nzb'}
-
-            total_bytes = 0
-            segment_count = 0
-            for seg in root.findall('.//nzb:segment', ns):
-                total_bytes += int(seg.get('bytes', 0))
-                segment_count += 1
+            if overview is None:
+                from ..core.nzb_parser import scan_nzb
+                overview = scan_nzb(nzb_path)
+            total_bytes, segment_count, payload = overview.totals
+            self._payload_estimate = int(payload / 1.03) if payload > 0 else 0
 
             self._state.total_bytes = total_bytes
             self._state.segments_total = segment_count
@@ -1587,6 +2505,12 @@ class DLERApp:
         if hasattr(self, '_is_paused') and self._is_paused:
             return
 
+        import time as _t
+        _b = int(getattr(stats, "bytes_downloaded", 0) or 0)
+        if _b > self._dl_last_bytes:
+            self._dl_last_bytes = _b
+            self._dl_last_inc_ts = _t.monotonic()
+
         # Smooth the displayed download speed from CUMULATIVE bytes. This works
         # in both single-process and multiprocess modes (in MP the main engine's
         # own _speed_tracker is idle), and a longer window + low EMA alpha damps
@@ -1600,6 +2524,10 @@ class DLERApp:
 
         if getattr(self, '_turbo_engine', None):
             try:
+                if getattr(self, "_mp_last_agg", None) is None:
+                    from ..core.unbuffered_writer import set_spool_pressure
+                    held, budget = self._turbo_engine.spool_usage()
+                    set_spool_pressure(100 * held // max(1, budget))
                 self._state.queue_raw = self._turbo_engine._raw_queue.qsize()
                 self._state.queue_write = self._turbo_engine._write_queue.qsize()
                 self._state.connections_active = len([c for c in self._turbo_engine._connections if c and c.socket])
@@ -1637,14 +2565,22 @@ class DLERApp:
             # Resume
             if hasattr(self._turbo_engine, 'resume'):
                 self._turbo_engine.resume()
+            _ev = getattr(self, "_mp_pause_event", None)
+            if _ev is not None:                 # multiprocess: the workers hold the engine
+                _ev.clear()
             self._is_paused = False
+            self._feed.paused(False)
             self._pause_btn.config(text="Pause")
             self._queue_info_var.set("Resumed")
         else:
             # Pause
             if hasattr(self._turbo_engine, 'pause'):
                 self._turbo_engine.pause()
+            _ev = getattr(self, "_mp_pause_event", None)
+            if _ev is not None:
+                _ev.set()
             self._is_paused = True
+            self._feed.paused(True)
             self._state.speed_mbps = 0  # Reset speed display
             # Update graph to show zero speed when paused
             if self._speed_graph:
@@ -1656,12 +2592,18 @@ class DLERApp:
         """Stop download — abort EVERY stage (download, MP child procs, post-processing)."""
         self._stop_requested = True
 
-        # 1. Multiprocess download: terminate the child processes.
-        if self._mp_stop_event is not None:
-            try:
-                self._mp_stop_event.set()
-            except Exception:
-                pass
+        # 1. Multiprocess download: terminate the child processes. Signalled
+        #    from a thread of its own: this runs on the interface thread, and a
+        #    cross-process event can block (it did, for ever, once the worker
+        #    had exited: see mp_engine._watch_stop).
+        ev = self._mp_stop_event
+        if ev is not None:
+            def _signal(e=ev):
+                try:
+                    e.set()
+                except Exception:
+                    pass
+            threading.Thread(target=_signal, name="DLER-StopSignal", daemon=True).start()
 
         # 2. Single-process engine.
         if self._turbo_engine:
@@ -1679,13 +2621,13 @@ class DLERApp:
         if self._active_processor is not None and hasattr(self._active_processor, 'stop'):
             try: self._active_processor.stop()
             except Exception: pass
-        import subprocess
-        for _tool in ('par2j64.exe', '7z.exe', '7zr.exe', 'UnRAR.exe'):
-            try:
-                subprocess.run(['taskkill', '/F', '/IM', _tool],
-                               capture_output=True, creationflags=0x08000000)
-            except Exception:
-                pass
+        # Only the tools THIS program started (a taskkill by image name used to
+        # end every 7z.exe of the machine, and never knew par2.exe).
+        try:
+            from ..core import child_procs
+            child_procs.kill_all()
+        except Exception:
+            pass
 
         # Reset state
         self._state.is_downloading = False
@@ -1700,7 +2642,7 @@ class DLERApp:
             self._speed_graph.update_speed(0.0)
 
         self._download_queue.clear()
-        self._log("Download stopped by user", "warning")
+        self._say("log.stopped", "warning")
         self._stop_btn.config(state="disabled")
         self._pause_btn.config(state="disabled", text="Pause")
         self._queue_info_var.set("Stopped")
@@ -1725,143 +2667,7 @@ class DLERApp:
         if warnings_text:
             full_message = "\n\n".join(warnings_text)
             self._master.after(100, lambda: messagebox.showwarning(
-                "Post-Processing Warnings",
-                full_message
-            ))
-
-    def _show_completion_summary(
-        self,
-        result,
-        download_size: int,
-        download_duration: float
-    ) -> None:
-        """Show detailed completion summary with metrics."""
-
-        def format_size(bytes_val: int) -> str:
-            if bytes_val >= 1024**3:
-                return f"{bytes_val / (1024**3):.2f} GB"
-            elif bytes_val >= 1024**2:
-                return f"{bytes_val / (1024**2):.1f} MB"
-            return f"{bytes_val / 1024:.0f} KB"
-
-        def format_duration(seconds: float) -> str:
-            if seconds >= 3600:
-                h, m = divmod(int(seconds), 3600)
-                m, s = divmod(m, 60)
-                return f"{h}h {m}m {s}s"
-            elif seconds >= 60:
-                m, s = divmod(int(seconds), 60)
-                return f"{m}m {s}s"
-            return f"{seconds:.1f}s"
-
-        lines = []
-
-        # Title based on success/repair status
-        if result.par2_repaired:
-            title = "Download Complete (Repaired)"
-        else:
-            title = "Download Complete"
-
-        # Files extracted
-        lines.append(f"Files extracted: {result.files_extracted}")
-
-        # Destination
-        if result.extract_path:
-            lines.append(f"Destination: {result.extract_path}")
-
-        lines.append("")  # Separator
-
-        # === DOWNLOAD METRICS ===
-        if download_size > 0 and download_duration > 0:
-            dl_speed = download_size / (download_duration * 1024 * 1024)
-            lines.append(f"Download: {format_size(download_size)} in {format_duration(download_duration)}")
-            lines.append(f"Network speed: {dl_speed:.1f} MB/s avg")
-
-        # === EXTRACTION METRICS ===
-        if result.extraction_duration_seconds > 0 and result.extracted_bytes > 0:
-            lines.append("")
-            lines.append(f"Extraction: {format_size(result.extracted_bytes)} in {format_duration(result.extraction_duration_seconds)}")
-            lines.append(f"Disk throughput: {result.extraction_speed_mbs:.1f} MB/s")
-
-        # === REPAIR INFO (only if repair actually happened) ===
-        if result.par2_repaired:
-            lines.append("")
-            lines.append("PAR2 repair was required and successful.")
-
-        # === TOTAL TIME ===
-        if result.duration_seconds > 0:
-            lines.append("")
-            lines.append(f"Total post-processing: {format_duration(result.duration_seconds)}")
-
-        # === WARNINGS (only critical ones) ===
-        if result.warnings:
-            from ..core.post_processor import WarningType
-            critical_warnings = []
-            for warning_type, warning_msg in result.warnings:
-                if warning_type == WarningType.ANTIVIRUS_BLOCK:
-                    critical_warnings.append(f"Antivirus: {warning_msg}")
-                elif warning_type == WarningType.CLEANUP_SKIPPED:
-                    critical_warnings.append(f"Cleanup: {warning_msg}")
-
-            if critical_warnings:
-                lines.append("")
-                lines.append("ATTENTION:")
-                lines.extend(critical_warnings)
-
-        message = "\n".join(lines)
-
-        self._master.after(100, lambda: self._show_themed_summary(title, message))
-
-    def _show_themed_summary(self, title: str, message: str) -> None:
-        """Dark-themed final summary dialog (disk/MP mode).
-
-        Replaces tkinter.messagebox.showinfo, which is a NATIVE Windows dialog
-        that is always light and cannot be themed — so the non-RAM completion
-        summary used to clash with the park-dark interface. This Toplevel matches
-        the rest of the app.
-        """
-        BG_DARK = "#1e1e1e"
-        BG_PANEL = "#262626"
-        FG_TEXT = "#e0e0e0"
-        FG_ACCENT = "#2d9254"   # green accent (matches the app)
-
-        dialog = tk.Toplevel(self._master)
-        dialog.title(title)
-        dialog.configure(bg=BG_DARK)
-        dialog.resizable(False, False)
-        dialog.transient(self._master)
-        try:
-            if self._icon_image:
-                dialog.iconphoto(False, self._icon_image)
-        except Exception:
-            pass
-
-        main = tk.Frame(dialog, bg=BG_DARK, padx=24, pady=18)
-        main.pack(fill="both", expand=True)
-
-        tk.Label(main, text=title, font=("Segoe UI", 15, "bold"),
-                 fg=FG_ACCENT, bg=BG_DARK, anchor="w").pack(fill="x")
-
-        body = tk.Frame(main, bg=BG_PANEL, padx=16, pady=12)
-        body.pack(fill="both", expand=True, pady=(12, 14))
-        tk.Label(body, text=message, font=("Consolas", 10), justify="left",
-                 fg=FG_TEXT, bg=BG_PANEL, anchor="w").pack(anchor="w")
-
-        close = tk.Button(main, text="Close", font=("Segoe UI", 10, "bold"),
-                          fg=FG_TEXT, bg=BG_PANEL, activebackground=FG_ACCENT,
-                          activeforeground="#ffffff", relief="flat", padx=22, pady=6,
-                          cursor="hand2", command=dialog.destroy)
-        close.pack(anchor="e")
-        dialog.bind("<Escape>", lambda _e: dialog.destroy())
-        dialog.bind("<Return>", lambda _e: dialog.destroy())
-
-        # Center over the main window.
-        dialog.update_idletasks()
-        x = self._master.winfo_rootx() + (self._master.winfo_width() - dialog.winfo_width()) // 2
-        y = self._master.winfo_rooty() + 90
-        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
-        dialog.lift()
-        dialog.focus_force()
+                self._tr("msg.warnings.title"), full_message))
 
     def _force_100_percent(self) -> None:
         """Force progress to 100% on main thread."""
@@ -1881,61 +2687,23 @@ class DLERApp:
         self._update_job = self._master.after(100, self._schedule_update)
 
     def _update_ui(self) -> None:
-        """Update UI with fixed-width values."""
-        # Speed (adaptive units)
-        speed_val, speed_unit = format_speed(self._state.speed_mbps)
-        self._speed_var.set(speed_val)
-        self._speed_unit_var.set(speed_unit)
-
-        # Update speed graph (only during actual download, not post-processing)
-        if self._speed_graph and self._state.is_downloading and not self._state.is_post_processing:
-            self._speed_graph.update_speed(self._state.speed_mbps)
-
-        # Progress (skip update during post-processing to let PP control it)
-        if not self._state.is_post_processing:
-            self._progress_var.set(self._state.progress_percent)
-            self._percent_var.set(f"{self._state.progress_percent:5.1f}%")
-
-        # File name (truncate to fixed width)
-        if self._state.is_downloading and self._state.current_file:
-            name = self._state.current_file
-            if len(name) > 45:
-                name = name[:42] + "..."
-            self._file_var.set(name)
-        else:
-            self._file_var.set("No file selected")
-
-        # ETA (fixed width)
-        if hasattr(self, '_is_paused') and self._is_paused:
-            self._eta_var.set(" Paused")
-        elif self._state.is_downloading and self._state.eta_seconds > 0:
-            eta = self._state.eta_seconds
-            if eta < 60:
-                self._eta_var.set(f"{int(eta):3d}s")
-            elif eta < 3600:
-                self._eta_var.set(f"{int(eta // 60):2d}m {int(eta % 60):02d}s")
-            else:
-                self._eta_var.set(f"{int(eta // 3600)}h {int((eta % 3600) // 60):02d}m")
-        else:
-            self._eta_var.set("  --:--")
-
-        # Size (adaptive units)
-        dl_str = format_size(self._state.downloaded_bytes)
-        total_str = format_size(self._state.total_bytes) if self._state.total_bytes > 0 else "---"
-        self._size_var.set(f"{dl_str} / {total_str}")
-
-        # Statistics
-        self._segments_var.set(f"{self._state.segments_done} / {self._state.segments_total}")
-        self._conn_var.set(f"{self._state.connections_active} / {self._state.connections_total}")
-        self._queues_var.set(f"{self._state.queue_raw} / {self._state.queue_write}")
-
-        # Total downloaded
-        if self._state.is_downloading:
-            self._total_var.set(f"Downloaded: {format_size(self._state.downloaded_bytes)}")
-        else:
-            self._total_var.set("")
-
-        # Update system tray tooltip
+        """Refresh the window (at the configured rate) and the tray tooltip."""
+        import time as _t
+        now = _t.monotonic()
+        try:
+            rate = max(250, int(getattr(self._config.ui, "refresh_rate_ms", 500) or 500)) if self._config else 500
+        except Exception:
+            rate = 500
+        if (now - self._last_view_refresh) * 1000.0 >= rate:
+            self._last_view_refresh = now
+            try:
+                self._sync_feed()
+            except Exception as e:
+                logger.debug(f"[VIEW] sync skipped: {e}")
+            if now - self._last_theme_check >= 2.0:          # "Auto" follows Windows
+                self._last_theme_check = now
+                self._apply_ui_settings()
+            self._view.refresh()
         self._update_tray_tooltip()
 
     def run(self) -> None:
@@ -1945,10 +2713,23 @@ class DLERApp:
             self._master.withdraw()
             logger.info("Started minimized to system tray")
 
-        if HAS_TKMT:
-            self._root.run()
-        else:
-            self._root.mainloop()
+        # Centre the window ourselves and run the Tk loop directly: the theme
+        # library's own run() would pin the minimum size to the current size
+        # (the window must be able to shrink to 640 px high).
+        try:
+            self._master.update_idletasks()
+            k = getattr(self, "_ui_scale", 1.0)
+            w = round(760 * k)
+            h = min(round(860 * k), max(round(640 * k), self._master.winfo_screenheight() - 120))
+            x = max(0, (self._master.winfo_screenwidth() - w) // 2)
+            y = max(0, (self._master.winfo_screenheight() - h) // 2 - 20)
+            self._master.geometry(f"{w}x{h}+{x}+{y}")
+            self._master.minsize(w, round(640 * k))
+        except Exception:
+            pass
+        # Once the window is on screen: its title bar in the colours of the theme.
+        self._master.after(30, self._apply_ui_settings)
+        self._master.mainloop()
 
     # =========================================================================
     # System Tray Methods
@@ -1971,6 +2752,7 @@ class DLERApp:
             )
             if self._system_tray.start():
                 logger.info("System tray initialized")
+                self._apply_ui_settings()               # menu texts in the interface language
             else:
                 logger.warning("Failed to start system tray")
         except Exception as e:
@@ -1998,10 +2780,33 @@ class DLERApp:
         self._master.focus_force()
         logger.debug("Window restored from tray")
 
+    def _busy(self) -> bool:
+        """A release is being received, verified or extracted."""
+        t = getattr(self, "_work_thread", None)
+        return bool(t is not None and t.is_alive())
+
     def _quit_app(self) -> None:
         """Quit application completely."""
+        if self._busy():
+            # Quitting interrupts the work: say so, and do it cleanly if confirmed
+            # (the tools are stopped, a half-written extraction is removed).
+            try:
+                if not messagebox.askyesno(self._tr("msg.quit_busy.title"),
+                                           self._tr("msg.quit_busy.text"),
+                                           default=messagebox.NO, icon=messagebox.WARNING):
+                    return
+            except Exception:
+                pass
+            try:
+                self._stop_download()
+                t = self._work_thread
+                if t is not None:
+                    t.join(5.0)             # lets the extraction remove what it had started
+            except Exception:
+                pass
         logger.info("Application shutting down...")
         self._stop_watch_folder()
+        self._stop_ingest_api()
 
         # Stop system tray
         if self._system_tray:
@@ -2030,512 +2835,18 @@ class DLERApp:
         if not self._system_tray or not self._system_tray.is_running:
             return
 
-        if self._state.is_downloading:
-            speed_val, speed_unit = format_speed(self._state.speed_mbps)
-            tooltip = f"DLER - {speed_val} {speed_unit} ({self._state.progress_percent:.0f}%)"
-        elif self._state.is_post_processing:
-            tooltip = f"DLER - Post-processing..."
+        if self._state.is_post_processing:
+            tooltip = self._tr("tray.processing")
+        elif self._state.is_downloading:
+            try:
+                rate = self._view.tr.rate(self._state.speed_mbps * 1024 * 1024)
+            except Exception:
+                rate = ""
+            tooltip = self._tr("tray.receiving", rate=rate, percent=f"{self._state.progress_percent:.0f}")
         else:
-            tooltip = "DLER - Ready"
+            tooltip = self._tr("tray.ready")
 
         self._system_tray.update_tooltip(tooltip)
-
-
-class SettingsDialog:
-    """Settings dialog with tabs."""
-
-    def __init__(self, parent, config, on_save: Callable):
-        self._config = config
-        self._on_save = on_save
-
-        self._dialog = tk.Toplevel(parent)
-        self._dialog.title("Settings")
-        self._dialog.geometry("520x680")
-        self._dialog.resizable(False, False)
-        self._dialog.transient(parent)
-        self._dialog.grab_set()
-
-        self._create_ui()
-
-        self._dialog.update_idletasks()
-        x = parent.winfo_x() + (parent.winfo_width() - 520) // 2
-        y = parent.winfo_y() + (parent.winfo_height() - 680) // 2
-        self._dialog.geometry(f"+{x}+{y}")
-
-    def _create_ui(self) -> None:
-        """Create settings UI."""
-        notebook = ttk.Notebook(self._dialog)
-        notebook.pack(fill="both", expand=True, padx=15, pady=15)
-
-        # Server tab
-        server_frame = ttk.Frame(notebook, padding=20)
-        notebook.add(server_frame, text="Server")
-        self._create_server_tab(server_frame)
-
-        # Download tab
-        download_frame = ttk.Frame(notebook, padding=20)
-        notebook.add(download_frame, text="Download")
-        self._create_download_tab(download_frame)
-
-        # Performance tab
-        perf_frame = ttk.Frame(notebook, padding=20)
-        notebook.add(perf_frame, text="Perf")
-        self._create_performance_tab(perf_frame)
-
-        # Post-Processing tab
-        pp_frame = ttk.Frame(notebook, padding=20)
-        notebook.add(pp_frame, text="Post-Process")
-        self._create_postprocess_tab(pp_frame)
-
-        # Automation tab (watchfolder + post-process script)
-        automation_frame = ttk.Frame(notebook, padding=20)
-        notebook.add(automation_frame, text="Automation")
-        self._create_automation_tab(automation_frame)
-
-        # System tab (tray, auto-start)
-        system_frame = ttk.Frame(notebook, padding=20)
-        notebook.add(system_frame, text="System")
-        self._create_system_tab(system_frame)
-
-        # Buttons
-        btn_frame = ttk.Frame(self._dialog)
-        btn_frame.pack(fill="x", padx=15, pady=(0, 15))
-
-        ttk.Button(btn_frame, text="Save", command=self._save, width=12).pack(side="right", padx=(8, 0))
-        ttk.Button(btn_frame, text="Cancel", command=self._dialog.destroy, width=12).pack(side="right")
-
-    def _create_server_tab(self, parent) -> None:
-        """Server settings."""
-        parent.columnconfigure(1, weight=1)
-
-        row = 0
-        ttk.Label(parent, text="Host:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._host_var = tk.StringVar(value=self._config.server.host if self._config else "")
-        ttk.Entry(parent, textvariable=self._host_var, font=FONT_VALUE_SMALL).grid(row=row, column=1, sticky="ew", pady=6)
-        row += 1
-
-        ttk.Label(parent, text="Port:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._port_var = tk.IntVar(value=self._config.server.port if self._config else 563)
-        ttk.Entry(parent, textvariable=self._port_var, font=FONT_VALUE_SMALL).grid(row=row, column=1, sticky="ew", pady=6)
-        row += 1
-
-        self._ssl_var = tk.BooleanVar(value=self._config.server.use_ssl if self._config else True)
-        ttk.Checkbutton(parent, text="Use SSL/TLS", variable=self._ssl_var).grid(row=row, column=1, sticky="w", pady=6)
-        row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=15)
-        row += 1
-
-        ttk.Label(parent, text="Username:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._user_var = tk.StringVar(value=self._config.server.username if self._config else "")
-        ttk.Entry(parent, textvariable=self._user_var, font=FONT_VALUE_SMALL).grid(row=row, column=1, sticky="ew", pady=6)
-        row += 1
-
-        ttk.Label(parent, text="Password:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._pass_var = tk.StringVar(value=self._config.server.password if self._config else "")
-        ttk.Entry(parent, textvariable=self._pass_var, font=FONT_VALUE_SMALL, show="*").grid(row=row, column=1, sticky="ew", pady=6)
-        row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=15)
-        row += 1
-
-        ttk.Label(parent, text="Connections:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._conn_var = tk.IntVar(value=self._config.server.connections if self._config else 30)
-        conn_frame = ttk.Frame(parent)
-        conn_frame.grid(row=row, column=1, sticky="w", pady=6)
-        ttk.Spinbox(conn_frame, textvariable=self._conn_var, from_=1, to=100, width=8, font=FONT_VALUE_SMALL).pack(side="left")
-        ttk.Label(conn_frame, text="(1-100)", font=FONT_LABEL).pack(side="left", padx=(10, 0))
-        row += 1
-
-        ttk.Label(parent, text="Timeout:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._timeout_var = tk.IntVar(value=self._config.server.timeout if self._config else 30)
-        timeout_frame = ttk.Frame(parent)
-        timeout_frame.grid(row=row, column=1, sticky="w", pady=6)
-        ttk.Spinbox(timeout_frame, textvariable=self._timeout_var, from_=5, to=120, width=8, font=FONT_VALUE_SMALL).pack(side="left")
-        ttk.Label(timeout_frame, text="seconds", font=FONT_LABEL).pack(side="left", padx=(10, 0))
-
-    def _create_download_tab(self, parent) -> None:
-        """Download settings."""
-        parent.columnconfigure(1, weight=1)
-
-        row = 0
-        ttk.Label(parent, text="Output Directory:", font=FONT_LABEL).grid(row=row, column=0, columnspan=2, sticky="w", pady=6)
-        row += 1
-
-        dir_frame = ttk.Frame(parent)
-        dir_frame.grid(row=row, column=0, columnspan=2, sticky="ew", pady=6)
-        dir_frame.columnconfigure(0, weight=1)
-
-        self._dir_var = tk.StringVar(value=self._config.download.output_dir if self._config else str(Path.home() / "Downloads"))
-        ttk.Entry(dir_frame, textvariable=self._dir_var, font=FONT_VALUE_SMALL).grid(row=0, column=0, sticky="ew")
-        ttk.Button(dir_frame, text="Browse...", command=self._browse_dir, width=10).grid(row=0, column=1, padx=(8, 0))
-        row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=15)
-        row += 1
-
-        ttk.Label(parent, text="Max Retries:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._retries_var = tk.IntVar(value=self._config.download.max_retries if self._config else 3)
-        retry_frame = ttk.Frame(parent)
-        retry_frame.grid(row=row, column=1, sticky="w", pady=6)
-        ttk.Spinbox(retry_frame, textvariable=self._retries_var, from_=0, to=10, width=8, font=FONT_VALUE_SMALL).pack(side="left")
-        ttk.Label(retry_frame, text="per segment", font=FONT_LABEL).pack(side="left", padx=(10, 0))
-
-    def _create_performance_tab(self, parent) -> None:
-        """Performance settings."""
-        parent.columnconfigure(1, weight=1)
-
-        row = 0
-        info = ttk.Label(parent, text="TurboEngine advanced settings.\n0 = auto-detection.", font=FONT_LABEL)
-        info.grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 15))
-        row += 1
-
-        ttk.Label(parent, text="Decoder Threads:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._decoder_var = tk.IntVar(value=self._config.turbo.decoder_threads if self._config else 0)
-        dec_frame = ttk.Frame(parent)
-        dec_frame.grid(row=row, column=1, sticky="w", pady=6)
-        ttk.Spinbox(dec_frame, textvariable=self._decoder_var, from_=0, to=32, width=8, font=FONT_VALUE_SMALL).pack(side="left")
-        ttk.Label(dec_frame, text="(0 = auto)", font=FONT_LABEL).pack(side="left", padx=(10, 0))
-        row += 1
-
-        ttk.Label(parent, text="Writer Threads:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._writer_var = tk.IntVar(value=self._config.turbo.writer_threads if self._config else 8)
-        write_frame = ttk.Frame(parent)
-        write_frame.grid(row=row, column=1, sticky="w", pady=6)
-        ttk.Spinbox(write_frame, textvariable=self._writer_var, from_=1, to=32, width=8, font=FONT_VALUE_SMALL).pack(side="left")
-        ttk.Label(write_frame, text="(recommended: 8)", font=FONT_LABEL).pack(side="left", padx=(10, 0))
-        row += 1
-
-        ttk.Label(parent, text="Pipeline Depth:", font=FONT_LABEL).grid(row=row, column=0, sticky="w", pady=6)
-        self._pipeline_var = tk.IntVar(value=self._config.turbo.pipeline_depth if self._config else 20)
-        pipe_frame = ttk.Frame(parent)
-        pipe_frame.grid(row=row, column=1, sticky="w", pady=6)
-        ttk.Spinbox(pipe_frame, textvariable=self._pipeline_var, from_=5, to=50, width=8, font=FONT_VALUE_SMALL).pack(side="left")
-        ttk.Label(pipe_frame, text="(per connection)", font=FONT_LABEL).pack(side="left", padx=(10, 0))
-        row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=15)
-        row += 1
-
-        self._writethrough_var = tk.BooleanVar(value=self._config.turbo.write_through if self._config else False)
-        ttk.Checkbutton(parent, text="Write-through (bypass OS cache)", variable=self._writethrough_var).grid(row=row, column=0, columnspan=2, sticky="w", pady=6)
-
-    def _create_postprocess_tab(self, parent) -> None:
-        """Post-processing settings (PAR2 + extraction)."""
-        parent.columnconfigure(1, weight=1)
-
-        row = 0
-        # Enable post-processing
-        self._pp_enabled_var = tk.BooleanVar(
-            value=self._config.postprocess.enabled if self._config else True
-        )
-        ttk.Checkbutton(
-            parent,
-            text="Enable post-processing (PAR2 verify + extract)",
-            variable=self._pp_enabled_var
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=6)
-        row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=10)
-        row += 1
-
-        # Extract directory
-        ttk.Label(parent, text="Extract Directory:", font=FONT_LABEL).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(6, 2)
-        )
-        row += 1
-
-        extract_frame = ttk.Frame(parent)
-        extract_frame.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        extract_frame.columnconfigure(0, weight=1)
-
-        self._extract_dir_var = tk.StringVar(
-            value=self._config.postprocess.extract_dir if self._config else ""
-        )
-        ttk.Entry(extract_frame, textvariable=self._extract_dir_var, font=FONT_VALUE_SMALL).grid(
-            row=0, column=0, sticky="ew"
-        )
-        ttk.Button(
-            extract_frame, text="Browse...", command=self._browse_extract_dir, width=10
-        ).grid(row=0, column=1, padx=(8, 0))
-        row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=10)
-        row += 1
-
-        # PAR2 options
-        ttk.Label(parent, text="PAR2 Verification:", font=FONT_SECTION).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(6, 4)
-        )
-        row += 1
-
-        self._par2_verify_var = tk.BooleanVar(
-            value=self._config.postprocess.par2_verify if self._config else True
-        )
-        ttk.Checkbutton(
-            parent, text="Verify files with PAR2", variable=self._par2_verify_var
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2)
-        row += 1
-
-        self._par2_repair_var = tk.BooleanVar(
-            value=self._config.postprocess.par2_repair if self._config else True
-        )
-        ttk.Checkbutton(
-            parent, text="Auto-repair if needed", variable=self._par2_repair_var
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2)
-        row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=10)
-        row += 1
-
-        # Extraction options
-        ttk.Label(parent, text="Extraction:", font=FONT_SECTION).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(6, 4)
-        )
-        row += 1
-
-        self._auto_extract_var = tk.BooleanVar(
-            value=self._config.postprocess.auto_extract if self._config else True
-        )
-        ttk.Checkbutton(
-            parent, text="Auto-extract archives (RAR, ZIP, 7z)", variable=self._auto_extract_var
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2)
-        row += 1
-
-        self._cleanup_var = tk.BooleanVar(
-            value=self._config.postprocess.cleanup_after_extract if self._config else True
-        )
-        ttk.Checkbutton(
-            parent, text="Delete archives after extraction", variable=self._cleanup_var
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2)
-
-    def _create_automation_tab(self, parent) -> None:
-        """Watchfolder + post-process script settings."""
-        import tkinter as tk
-        from tkinter import filedialog, ttk
-        parent.columnconfigure(1, weight=1)
-        wf = self._config.watchfolder if self._config else None
-        ps = self._config.post_script if self._config else None
-        row = 0
-
-        ttk.Label(parent, text="Watchfolder", font=("Segoe UI", 11, "bold")).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(0, 6)); row += 1
-
-        self._wf_enabled_var = tk.BooleanVar(value=wf.enabled if wf else False)
-        ttk.Checkbutton(parent, text="Auto-ingest .nzb files dropped in a folder",
-                        variable=self._wf_enabled_var).grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2); row += 1
-
-        ttk.Label(parent, text="Folder:").grid(row=row, column=0, sticky="w", padx=(20, 0), pady=6)
-        self._wf_folder_var = tk.StringVar(value=wf.folder if wf else "")
-        folder_frame = ttk.Frame(parent); folder_frame.grid(row=row, column=1, sticky="ew", pady=6)
-        ttk.Entry(folder_frame, textvariable=self._wf_folder_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(folder_frame, text="Browse...",
-                   command=lambda: self._wf_folder_var.set(
-                       filedialog.askdirectory() or self._wf_folder_var.get())).pack(side="left", padx=(6, 0))
-        row += 1
-
-        ttk.Label(parent, text="Check folder every:").grid(row=row, column=0, sticky="w", padx=(20, 0), pady=6)
-        self._wf_interval_var = tk.IntVar(value=wf.poll_interval_s if wf else 5)
-        iv = ttk.Frame(parent); iv.grid(row=row, column=1, sticky="w", pady=6)
-        ttk.Spinbox(iv, textvariable=self._wf_interval_var, from_=1, to=3600, width=8).pack(side="left")
-        ttk.Label(iv, text="seconds (surveillance timer)").pack(side="left", padx=(10, 0)); row += 1
-
-        self._wf_autostart_var = tk.BooleanVar(value=wf.auto_start if wf else True)
-        ttk.Checkbutton(parent, text="Start download immediately (else just queue)",
-                        variable=self._wf_autostart_var).grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2); row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=12); row += 1
-        ttk.Label(parent, text="Post-process script", font=("Segoe UI", 11, "bold")).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(0, 6)); row += 1
-
-        self._ps_enabled_var = tk.BooleanVar(value=ps.enabled if ps else False)
-        ttk.Checkbutton(parent, text="Run a command after each download",
-                        variable=self._ps_enabled_var).grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2); row += 1
-
-        ttk.Label(parent, text="Command:").grid(row=row, column=0, sticky="w", padx=(20, 0), pady=6)
-        self._ps_command_var = tk.StringVar(value=ps.command if ps else "")
-        ttk.Entry(parent, textvariable=self._ps_command_var).grid(row=row, column=1, sticky="ew", pady=6); row += 1
-
-        ttk.Label(parent, text="Timeout:").grid(row=row, column=0, sticky="w", padx=(20, 0), pady=6)
-        self._ps_timeout_var = tk.IntVar(value=ps.timeout_s if ps else 300)
-        tv = ttk.Frame(parent); tv.grid(row=row, column=1, sticky="w", pady=6)
-        ttk.Spinbox(tv, textvariable=self._ps_timeout_var, from_=1, to=86400, width=8).pack(side="left")
-        ttk.Label(tv, text="seconds").pack(side="left", padx=(10, 0)); row += 1
-
-        ttk.Label(parent, text="Env vars: DLER_RELEASE, DLER_NZB, DLER_OUTPUT_DIR, DLER_EXTRACT_DIR,\n"
-                              "DLER_SUCCESS, DLER_REPAIRED, DLER_FILES_EXTRACTED, DLER_DOWNLOAD_BYTES",
-                  font=("Segoe UI", 8), foreground="#808080", justify="left").grid(
-            row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=(8, 0))
-
-    def _save_automation_settings(self) -> None:
-        self._config.watchfolder.enabled = self._wf_enabled_var.get()
-        self._config.watchfolder.folder = self._wf_folder_var.get()
-        # Spinboxes accept manually-typed text; clamp to the valid ranges and
-        # tolerate garbage so a bad entry can never persist or raise on save.
-        try:
-            interval = int(self._wf_interval_var.get())
-        except (ValueError, tk.TclError):
-            interval = 5
-        self._config.watchfolder.poll_interval_s = max(1, min(3600, interval))
-        self._config.watchfolder.auto_start = self._wf_autostart_var.get()
-        self._config.post_script.enabled = self._ps_enabled_var.get()
-        self._config.post_script.command = self._ps_command_var.get()
-        try:
-            timeout = int(self._ps_timeout_var.get())
-        except (ValueError, tk.TclError):
-            timeout = 300
-        self._config.post_script.timeout_s = max(1, timeout)
-
-    def _create_system_tab(self, parent) -> None:
-        """System settings (tray, auto-start)."""
-        parent.columnconfigure(1, weight=1)
-
-        row = 0
-
-        # System Tray Section
-        ttk.Label(parent, text="System Tray:", font=FONT_SECTION).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(0, 4)
-        )
-        row += 1
-
-        # Minimize to tray
-        self._minimize_to_tray_var = tk.BooleanVar(
-            value=self._config.ui.minimize_to_tray if self._config else True
-        )
-        ttk.Checkbutton(
-            parent,
-            text="Minimize to tray instead of closing",
-            variable=self._minimize_to_tray_var
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2)
-        row += 1
-
-        # Start minimized
-        self._start_minimized_var = tk.BooleanVar(
-            value=self._config.ui.start_minimized if self._config else False
-        )
-        ttk.Checkbutton(
-            parent,
-            text="Start minimized in system tray",
-            variable=self._start_minimized_var
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2)
-        row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=10)
-        row += 1
-
-        # Windows Startup Section
-        ttk.Label(parent, text="Windows Startup:", font=FONT_SECTION).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(0, 4)
-        )
-        row += 1
-
-        # Start with Windows
-        self._start_with_windows_var = tk.BooleanVar(
-            value=self._config.ui.start_with_windows if self._config else False
-        )
-        ttk.Checkbutton(
-            parent,
-            text="Start DLER when Windows starts",
-            variable=self._start_with_windows_var
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2)
-        row += 1
-
-        # Note
-        note = ttk.Label(
-            parent,
-            text="(Registry: HKEY_CURRENT_USER, no admin required)",
-            font=("Segoe UI", 8),
-            foreground="gray"
-        )
-        note.grid(row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=(5, 0))
-        row += 1
-
-        ttk.Separator(parent, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=10)
-        row += 1
-
-        # Notifications Section
-        ttk.Label(parent, text="Notifications:", font=FONT_SECTION).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(0, 4)
-        )
-        row += 1
-
-        # Show completion summary
-        self._show_completion_summary_var = tk.BooleanVar(
-            value=self._config.ui.show_completion_summary if self._config else True
-        )
-        ttk.Checkbutton(
-            parent,
-            text="Show completion summary popup after download",
-            variable=self._show_completion_summary_var
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=(20, 0), pady=2)
-
-    def _browse_extract_dir(self) -> None:
-        """Browse extraction directory."""
-        path = filedialog.askdirectory(initialdir=self._extract_dir_var.get())
-        if path:
-            self._extract_dir_var.set(path)
-
-    def _browse_dir(self) -> None:
-        """Browse directory."""
-        path = filedialog.askdirectory(initialdir=self._dir_var.get())
-        if path:
-            self._dir_var.set(path)
-
-    def _save(self) -> None:
-        """Save settings."""
-        from ..utils.config import Config, save_config
-
-        if self._config is None:
-            self._config = Config()
-
-        self._config.server.host = self._host_var.get()
-        self._config.server.port = self._port_var.get()
-        self._config.server.use_ssl = self._ssl_var.get()
-        self._config.server.username = self._user_var.get()
-        self._config.server.password = self._pass_var.get()
-        self._config.server.connections = self._conn_var.get()
-        self._config.server.timeout = self._timeout_var.get()
-
-        self._config.download.output_dir = self._dir_var.get()
-        self._config.download.max_retries = self._retries_var.get()
-
-        self._config.turbo.decoder_threads = self._decoder_var.get()
-        self._config.turbo.writer_threads = self._writer_var.get()
-        self._config.turbo.pipeline_depth = self._pipeline_var.get()
-        self._config.turbo.write_through = self._writethrough_var.get()
-
-        # Post-processing settings
-        self._config.postprocess.enabled = self._pp_enabled_var.get()
-        self._config.postprocess.extract_dir = self._extract_dir_var.get()
-        self._config.postprocess.par2_verify = self._par2_verify_var.get()
-        self._config.postprocess.par2_repair = self._par2_repair_var.get()
-        self._config.postprocess.auto_extract = self._auto_extract_var.get()
-        self._config.postprocess.cleanup_after_extract = self._cleanup_var.get()
-
-        # Automation settings (watchfolder + post-process script)
-        self._save_automation_settings()
-
-        # System settings (tray, auto-start, notifications)
-        self._config.ui.minimize_to_tray = self._minimize_to_tray_var.get()
-        self._config.ui.start_minimized = self._start_minimized_var.get()
-        self._config.ui.start_with_windows = self._start_with_windows_var.get()
-        self._config.ui.show_completion_summary = self._show_completion_summary_var.get()
-
-        # Update Windows auto-start registry
-        if HAS_SYSTEM_TRAY:
-            set_autostart(
-                self._config.ui.start_with_windows,
-                self._config.ui.start_minimized
-            )
-
-        if save_config(self._config):
-            self._on_save(self._config)
-            self._dialog.destroy()
-        else:
-            messagebox.showerror("Error", "Failed to save settings")
 
 
 def main():

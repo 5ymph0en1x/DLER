@@ -26,7 +26,7 @@ import shutil
 import logging
 import threading
 import subprocess
-import xml.etree.ElementTree as ET
+from .nzb_parser import NZBOverview, scan_nzb
 from pathlib import Path
 from typing import Optional, List, Dict, Callable, Tuple, Set
 from dataclasses import dataclass, field
@@ -34,6 +34,8 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed, Future
 from enum import Enum
 import time
+
+from . import failure_codes as _fc
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +104,7 @@ def _normalize_filename(filename: str) -> str:
     return normalized
 
 
-def quick_nzb_analysis(nzb_path: Path) -> Tuple[str, bool, bool]:
+def quick_nzb_analysis(nzb_path: Path, overview: Optional[NZBOverview] = None) -> Tuple[str, bool, bool]:
     """
     Quickly analyze NZB to determine title, archives presence, and obfuscation.
 
@@ -127,26 +129,10 @@ def quick_nzb_analysis(nzb_path: Path) -> Tuple[str, bool, bool]:
     is_obfuscated = False
 
     try:
-        tree = ET.parse(nzb_path)
-        root = tree.getroot()
-        ns = {'nzb': 'http://www.newzbin.com/DTD/2003/nzb'}
-
-        # Get title from metadata
-        for meta in root.findall('.//nzb:meta', ns):
-            if meta.get('type', '').lower() == 'name' and meta.text:
-                title = meta.text.strip()
-                break
-        else:
-            for meta in root.findall('.//meta'):
-                if meta.get('type', '').lower() == 'name' and meta.text:
-                    title = meta.text.strip()
-                    break
-
-        # Check file subjects for archive/media extensions
-        file_elements = root.findall('.//nzb:file', ns) or root.findall('.//file')
-
-        for file_elem in file_elements:
-            subject = file_elem.get('subject', '').lower()
+        overview = overview if overview is not None else scan_nzb(nzb_path)
+        title = overview.meta.get('name') or title
+        for item in overview.files:
+            subject = item.subject.lower()
 
             # Detect obfuscation: subject has no recognizable extension
             has_extension = any(ext in subject for ext in archive_patterns | media_patterns | {'.par2', '.nfo', '.sfv'})
@@ -189,6 +175,9 @@ def quick_nzb_analysis(nzb_path: Path) -> Tuple[str, bool, bool]:
     return title, has_archives, is_obfuscated
 
 
+from . import child_procs
+
+
 class PostProcessStatus(Enum):
     """Post-processing status."""
     PENDING = "pending"
@@ -229,11 +218,32 @@ class PostProcessResult:
     extraction_duration_seconds: float = 0.0
     extracted_bytes: int = 0
 
+    # Unified final-write phase (extraction / relocation / fluxtendu).
+    # Relocation + fluxtendu are filled by the GUI; extraction is filled here.
+    final_kind: str = ""           # "" | "extraction" | "relocation" | "fluxtendu"
+    final_write_bytes: int = 0
+    final_write_s: float = 0.0
+
+    # Why it failed, for the interface (see failure_codes.py; "" = not classified,
+    # the message is then shown as it is) and the figures that explain it.
+    reason_code: str = ""
+    blocks_needed: int = 0         # PAR2: slices to rebuild
+    blocks_available: int = 0      # PAR2: recovery slices found
+    disk: str = ""                 # drive letter for disk failures
+    dest_touched: bool = False     # files of this release exist in the destination
+
     @property
     def extraction_speed_mbs(self) -> float:
         """Extraction speed in MB/s."""
         if self.extraction_duration_seconds > 0 and self.extracted_bytes > 0:
             return (self.extracted_bytes / (1024 * 1024)) / self.extraction_duration_seconds
+        return 0.0
+
+    @property
+    def final_speed_mbs(self) -> float:
+        """Final-write throughput in MB/s (base-10), 0.0 if unmeasured."""
+        if self.final_write_s > 0 and self.final_write_bytes > 0:
+            return round(self.final_write_bytes / 1e6 / self.final_write_s, 1)
         return 0.0
 
 
@@ -278,6 +288,16 @@ def robust_move_file(src: Path, dest: Path, max_retries: int = 3, delay: float =
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     result = MoveResult()
+
+    # Same volume: a move is a rename — instant, no byte copied. Any failure
+    # (different volume, or the source briefly locked by a scanner) falls
+    # through to the copy+delete path below, which tolerates a locked source.
+    try:
+        os.replace(str(src), str(dest))
+        result.success = True
+        return result
+    except OSError:
+        pass
 
     for attempt in range(max_retries):
         try:
@@ -432,6 +452,202 @@ class ExtractionResult:
     duration: float
 
 
+def _rar_set_packed_size(first_volume: Path) -> int:
+    """Total on-disk size of the RAR set starting at ``first_volume`` (used only
+    as a progress denominator; 0 when it cannot be worked out)."""
+    try:
+        name = first_volume.name
+        low = name.lower()
+        m = re.match(r'^(.*)\.part\d+\.rar$', low)
+        if m:
+            prefix = name[:len(m.group(1))].lower() + ".part"
+            vols = [f for f in first_volume.parent.iterdir()
+                    if f.name.lower().startswith(prefix) and f.name.lower().endswith(".rar")]
+        elif low.endswith(".rar"):
+            stem = low[:-4]
+            vols = [f for f in first_volume.parent.iterdir()
+                    if f.name.lower() == low
+                    or re.match(re.escape(stem) + r'\.[r-z]\d\d$', f.name.lower())]
+        else:
+            vols = [first_volume]
+        return sum(f.stat().st_size for f in vols if f.is_file())
+    except OSError:
+        return 0
+
+
+def try_unrar_streaming(
+    archive: Path,
+    output_dir: Path,
+    password: Optional[str] = None,
+    stop_flag: Optional[Callable[[], bool]] = None,
+    on_progress: Optional[Callable[[str, float], None]] = None,
+    on_bytes: Optional[Callable[[int, int], None]] = None,
+) -> Optional[Tuple[bool, int, str]]:
+    """Extract a RAR set through UnRAR64.dll + the unbuffered sequential writer.
+
+    ``on_bytes(written, announced)``: bytes written to the destination so far
+    and the unpacked size the archive has announced so far (0 = unknown).
+
+    This is the preferred path for every RAR archive: ~2.5x faster to an HDD
+    than ``7z x`` (buffered writes, single-threaded RAR decoding).
+
+    Returns ``(success, files_count, message)`` when the outcome is final
+    (extracted, cancelled, or the password is missing/wrong — 7z would fail the
+    same way), or ``None`` when the caller should fall back to 7z: not a RAR
+    file, DLL unavailable, or an error 7z may tolerate. On failure everything
+    this attempt created has already been removed.
+    """
+    try:
+        with open(archive, "rb") as fh:
+            if fh.read(6) != b"Rar!\x1a\x07":
+                return None
+        from .unrar_extract import UnrarStreamExtractor, unrar_available
+        if not unrar_available():
+            return None
+    except Exception as e:
+        logger.debug(f"UnRAR streaming not applicable to {archive}: {e}")
+        return None
+
+    total = _rar_set_packed_size(archive)
+    box = {}
+
+    def progress_cb(done_bytes: int, name: str) -> None:
+        if on_bytes is not None:
+            try:
+                on_bytes(int(done_bytes), int(getattr(box.get("ex"), "unpacked_seen", 0) or 0))
+            except Exception:
+                pass
+        if on_progress is not None:
+            pct = min(99.0, done_bytes * 100.0 / total) if total > 0 else -1
+            try:
+                on_progress(f"Extracting: {name}" if name else "Extracting...", pct)
+            except Exception:
+                pass
+
+    start = time.time()
+    try:
+        ex = box["ex"] = UnrarStreamExtractor(
+            archive, output_dir, password=password,
+            stop_flag=stop_flag, on_progress=progress_cb,
+        )
+        res = ex.run()
+    except Exception as e:
+        logger.warning(f"UnRAR streaming crashed on {archive.name}: {e} -> 7z fallback")
+        return None
+    elapsed = time.time() - start
+
+    if res.ok:
+        mbps = res.bytes_written / 1e6 / max(elapsed, 1e-6)
+        logger.info(f"Extraction OK: {len(res.files)} files ({elapsed:.1f}s, "
+                    f"{mbps:.0f} MB/s, UnRAR + unbuffered writer)")
+        return True, len(res.files), f"Extracted {len(res.files)} files ({elapsed:.1f}s)"
+    if res.cancelled:
+        return False, 0, "Cancelled"
+    if res.need_password:
+        return False, 0, "Wrong password"
+    logger.warning(f"UnRAR streaming failed on {archive.name}: {res.reason} -> 7z fallback")
+    return None
+
+
+def try_sevenzip_streaming(
+    sevenzip_path: Optional[str],
+    archive: Path,
+    output_dir: Path,
+    password: Optional[str] = None,
+    stop_flag: Optional[Callable[[], bool]] = None,
+    on_progress: Optional[Callable[[str, float], None]] = None,
+    on_bytes: Optional[Callable[[int, int], None]] = None,
+    threads: int = 0,
+) -> Optional[Tuple[bool, int, str]]:
+    """Extract an archive 7-Zip can read with 7z.exe doing the decoding and
+    this program doing the writing (see ``sevenzip_stream``): large files reach
+    the destination through the unbuffered sequential writer instead of 7z's
+    buffered writes, and progress is known to the byte.
+
+    Same contract as ``try_unrar_streaming``: ``(success, files_count,
+    message)`` when the outcome is final (extracted, cancelled, wrong
+    password), ``None`` when the caller should run ``7z x`` itself — 7z not
+    available, an archive this path does not pay for (many small files), or
+    an error. On failure everything this attempt created has been removed.
+    """
+    if not sevenzip_path:
+        return None
+    try:
+        from .sevenzip_stream import SevenZipStreamExtractor, list_entries, worth_streaming
+        from .child_procs import adopt
+        entries, why = list_entries(sevenzip_path, archive, password)
+    except Exception as e:
+        logger.debug(f"7z streaming not applicable to {archive}: {e}")
+        return None
+    if entries is None:
+        if why == "password":
+            return False, 0, "Wrong password"
+        logger.debug(f"7z streaming: {archive.name}: {why}")
+        return None
+    if not worth_streaming(entries):
+        return None
+
+    box = {}
+
+    def progress_cb(done_bytes: int, name: str) -> None:
+        total = int(getattr(box.get("ex"), "unpacked_total", 0) or 0)
+        if on_bytes is not None:
+            try:
+                on_bytes(int(done_bytes), total)
+            except Exception:
+                pass
+        if on_progress is not None:
+            pct = min(99.0, done_bytes * 100.0 / total) if total > 0 else -1
+            try:
+                on_progress(f"Extracting: {Path(name).name}" if name else "Extracting...", pct)
+            except Exception:
+                pass
+
+    start = time.time()
+    try:
+        ex = box["ex"] = SevenZipStreamExtractor(
+            sevenzip_path, archive, output_dir, password=password, stop_flag=stop_flag,
+            on_progress=progress_cb, threads=threads, entries=entries, on_process=adopt)
+        res = ex.run()
+    except Exception as e:
+        logger.warning(f"7z streaming crashed on {archive.name}: {e} -> 7z x")
+        return None
+    elapsed = time.time() - start
+
+    if res.ok:
+        mbps = res.bytes_written / 1e6 / max(elapsed, 1e-6)
+        logger.info(f"Extraction OK: {len(res.files)} files ({elapsed:.1f}s, "
+                    f"{mbps:.0f} MB/s, 7z + unbuffered writer)")
+        return True, len(res.files), f"Extracted {len(res.files)} files ({elapsed:.1f}s)"
+    if res.cancelled:
+        return False, 0, "Cancelled"
+    if res.need_password:
+        return False, 0, "Wrong password"
+    logger.warning(f"7z streaming failed on {archive.name}: {res.reason} -> 7z x")
+    return None
+
+
+def try_streaming_extract(
+    sevenzip_path: Optional[str],
+    archive: Path,
+    output_dir: Path,
+    password: Optional[str] = None,
+    stop_flag: Optional[Callable[[], bool]] = None,
+    on_progress: Optional[Callable[[str, float], None]] = None,
+    on_bytes: Optional[Callable[[int, int], None]] = None,
+    threads: int = 0,
+) -> Optional[Tuple[bool, int, str]]:
+    """The fast paths, in order: UnRAR DLL for RAR sets, then 7z.exe on a pipe
+    for the rest. ``None`` when neither applies: run ``7z x``."""
+    streamed = try_unrar_streaming(archive, output_dir, password, stop_flag=stop_flag,
+                                   on_progress=on_progress, on_bytes=on_bytes)
+    if streamed is not None:
+        return streamed
+    return try_sevenzip_streaming(sevenzip_path, archive, output_dir, password,
+                                  stop_flag=stop_flag, on_progress=on_progress,
+                                  on_bytes=on_bytes, threads=threads)
+
+
 class ParallelExtractor:
     """
     Parallel archive extraction with resource balancing.
@@ -494,6 +710,21 @@ class ParallelExtractor:
         start_time = time.time()
 
         try:
+            # Fast paths first (UnRAR DLL, or 7z on a pipe + our own writer);
+            # a plain `7z x` stays the fallback.
+            streamed = try_streaming_extract(self.sevenzip_path, archive, output_dir, password,
+                                             threads=self.threads_per_extraction)
+            if streamed is not None:
+                ok, count, msg = streamed
+                with self._lock:
+                    self._completed += 1
+                    pct = (self._completed / max(1, self._total)) * 100
+                    self._report_progress(
+                        f"Extracting: {self._completed}/{self._total}", pct)
+                return ExtractionResult(
+                    archive=archive, success=ok, files_extracted=count,
+                    message=msg, duration=time.time() - start_time)
+
             # Build 7z command with reduced thread count for parallel execution
             cmd = [
                 self.sevenzip_path,
@@ -515,7 +746,7 @@ class ParallelExtractor:
 
             logger.debug(f"Parallel extract [{index}]: {archive.name}")
 
-            result = subprocess.run(
+            result = child_procs.run(
                 cmd,
                 capture_output=True,
                 text=True,
@@ -814,14 +1045,15 @@ class StreamingPostProcessor:
 
     def _find_par2(self) -> Optional[str]:
         """Find PAR2 executable."""
-        # Check bundled tools first
+        # Bundled tools first: par2cmdline-turbo (par2.exe), then MultiPar.
         if hasattr(sys, '_MEIPASS'):
-            bundled = Path(sys._MEIPASS) / 'tools' / 'par2j64.exe'
+            tools = Path(sys._MEIPASS) / 'tools'
         else:
-            bundled = Path(__file__).parent.parent.parent / 'tools' / 'par2j64.exe'
-
-        if bundled.exists():
-            return str(bundled)
+            tools = Path(__file__).parent.parent.parent / 'tools'
+        for name in ('par2.exe', 'par2j64.exe'):
+            bundled = tools / name
+            if bundled.exists():
+                return str(bundled)
 
         # Check common paths
         paths = [
@@ -857,11 +1089,16 @@ class StreamingPostProcessor:
         """
         with self._lock:
             self._completed_files.add(file_path)
+            if self._is_main_par2(file_path) and self._par2_main_file is None:
+                self._par2_main_file = file_path
 
-        # Check if this is a main PAR2 file
-        if self._is_main_par2(file_path) and not self._par2_started:
-            logger.info(f"Main PAR2 file complete: {file_path.name}")
-            self._start_early_par2(file_path)
+        # NOTE: no PAR2 run is started here. The main .par2 normally completes
+        # while the data files are still preallocated placeholders, so a verify
+        # at this point scans the whole set mid-download only to answer "repair
+        # needed" — a false alarm that then forced a second, full repair pass.
+        # Integrity during the download is covered per article (yEnc CRC32);
+        # the authoritative PAR2 pass runs once, after the download, and is
+        # skipped entirely when the download was clean (PostProcessor.process).
 
     def _start_early_par2(self, par2_file: Path) -> None:
         """Start PAR2 verification in background thread."""
@@ -920,44 +1157,8 @@ class StreamingPostProcessor:
             (verified_ok, repaired, message)
         """
         try:
-            cmd = [
-                self.par2_path,
-                'verify',  # Verify only, no repair
-                '-q',  # Quiet
-                f'-t{self.threads}',
-                str(par2_file)
-            ]
-
-            logger.debug(f"Running early PAR2: {' '.join(cmd)}")
-            start_time = time.time()
-
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                cwd=str(par2_file.parent),
-                timeout=1800,  # 30 min max for early check
-                creationflags=SUBPROCESS_FLAGS
-            )
-
-            elapsed = time.time() - start_time
-
-            if result.returncode == 0:
-                return True, False, f"Verified OK ({elapsed:.1f}s)"
-            else:
-                # Check output for details
-                output = result.stderr or result.stdout or ""
-
-                # Missing blocks can be recovered with more PAR2 volumes
-                if 'repair is required' in output.lower() or result.returncode == 1:
-                    return False, False, f"Repair needed ({elapsed:.1f}s)"
-                elif 'repair is not possible' in output.lower():
-                    return False, False, f"Repair not possible - missing data"
-                else:
-                    return False, False, f"Verify failed: {output[:100]}"
-
-        except subprocess.TimeoutExpired:
-            return False, False, "Verification timeout"
+            from .par2_runner import run_par2
+            return run_par2(self.par2_path, par2_file, repair=False, timeout=1800)
         except Exception as e:
             return False, False, str(e)
 
@@ -1306,6 +1507,22 @@ class StreamingExtractor:
             output_dir = self.extract_dir / base_name
             output_dir.mkdir(parents=True, exist_ok=True)
 
+            # Fast paths first (UnRAR DLL, or 7z on a pipe + our own writer);
+            # a plain `7z x` stays the fallback.
+            streamed = try_streaming_extract(self.sevenzip_path, first_part, output_dir,
+                                             self.password, threads=self.threads_per_extraction)
+            if streamed is not None:
+                ok, files_count, msg = streamed
+                logger.info(f"StreamingExtractor: {base_name} via a fast path: ok={ok} {msg}")
+                with self._lock:
+                    self._extraction_results.append((base_name, ok, files_count if ok else 0))
+                if self.on_extraction_complete:
+                    try:
+                        self.on_extraction_complete(base_name, ok, files_count if ok else 0)
+                    except Exception:
+                        pass
+                return ok, (files_count if ok else 0)
+
             # Count existing files before extraction
             existing_files = set(f for f in output_dir.rglob('*') if f.is_file())
 
@@ -1329,7 +1546,7 @@ class StreamingExtractor:
 
             logger.info(f"StreamingExtractor: Running 7z for {base_name}")
 
-            result = subprocess.run(
+            result = child_procs.run(
                 cmd,
                 capture_output=True,
                 text=True,
@@ -1469,6 +1686,213 @@ class StreamingExtractor:
         self._extraction_executor.shutdown(wait=False)
 
 
+class StreamingRouter:
+    """Route a download to flux-tendu streaming extraction, with fallback.
+
+    Task 6 of flux-tendu streaming extraction Plan 1. The Router is the bridge
+    between the download engine's callbacks and the ArchiveProbe + StreamingDemuxer
+    pipeline (built and approved in Tasks 1-5).
+
+    Lifecycle (driven by the engine / post-processing flow):
+      1. ``on_first_bytes(filename, head_bytes)`` — fired by the engine once a
+         file's first >=64 KB are available. The Router probes the header; if the
+         archive is plain stored RAR4/RAR5 it creates a StreamingDemuxer and sets
+         ``streaming_active = True``. Otherwise it stays inactive (the normal
+         extractor will run later).
+      2. ``on_file_complete(file_path, filename)`` — fired by the engine when a
+         volume finishes. If streaming is active the volume bytes are fed to the
+         demuxer. **Degraded path:** if ``on_first_bytes`` was never called (e.g.
+         the MP engine cannot fire it cleanly), the Router probes lazily on the
+         FIRST ``on_file_complete`` so it can still stream.
+      3. ``finalize() -> bool`` — returns True only when streaming produced the
+         full, CRC-verified output. Any abort (CRC mismatch, truncation,
+         unexpected structure, read error) or non-streamable archive yields
+         False, and the caller MUST run the existing extraction path unchanged.
+
+    Zero-regression contract: the Router never deletes the downloaded volumes and
+    never raises into the engine. On ANY problem it falls back silently; the
+    StreamingDemuxer deletes its own partial outputs before aborting.
+    """
+
+    def __init__(self, extract_dir, password=None):
+        # Imported lazily so post_processor stays importable even if the
+        # streaming modules are absent in some stripped build.
+        from src.core.archive_probe import ArchiveProbe
+
+        self._ArchiveProbe = ArchiveProbe
+        self.extract_dir = Path(extract_dir)
+        self.password = password
+        self.streaming_active = False
+        self._demuxer = None
+        self._aborted = False
+        # True once we have attempted a probe (eager via on_first_bytes OR lazy
+        # via the first on_file_complete) — prevents re-probing every volume.
+        self._probed = False
+        self._router_lock = threading.RLock()
+        # Every completed volume (path, filename), buffered so a volume that
+        # finishes BEFORE engagement (e.g. a continuation part completing before
+        # volume 0 under out-of-order downloads) is replayed once we engage,
+        # rather than being read once and dropped.
+        self._completed: list = []
+        self._fed_paths: set = set()
+
+    def _probe_and_engage(self, head_bytes) -> None:
+        """Probe head bytes; engage the demuxer iff the head is the streamable,
+        single-inner-file, FIRST volume of a stored RAR set.
+
+        Commit semantics: ``_probed`` is set True only when we ENGAGE or hit a
+        structural disqualifier (compressed / multi-file / non-RAR). A streamable
+        continuation volume that merely reached the threshold before volume 0
+        leaves ``_probed`` False so a later probe can still engage — matching
+        DrainController._bootstrap's first-volume gate (previously the Router
+        engaged on the bare ``streamable`` flag and could latch onto a mid-set
+        volume).
+        """
+        try:
+            r = self._ArchiveProbe.probe(head_bytes, self.password)
+        except Exception as e:  # never let a probe error break the download
+            logger.warning(f"[STREAM] probe error -> normal extraction ({e})")
+            self._probed = True
+            return
+        if not r.streamable:
+            # "no file header" = a continuation volume; keep waiting for vol 0.
+            if "no file header" in (r.reason or "").lower():
+                return
+            logger.info(
+                f"[STREAM] not streamable ({r.reason}); using normal extraction"
+            )
+            self._probed = True
+            return
+        if len(r.files) != 1:
+            logger.info(
+                f"[STREAM] multi-file RAR ({len(r.files)} inner files) out of scope; "
+                f"using normal extraction"
+            )
+            self._probed = True
+            return
+        from src.core.ram_rar import is_first_rar_volume
+        if not is_first_rar_volume(head_bytes):
+            # Streamable single-file continuation volume reached the threshold
+            # before volume 0 — wait for the first volume; do NOT commit.
+            return
+        try:
+            from src.core.streaming_demuxer import StreamingDemuxer
+
+            self._demuxer = StreamingDemuxer(
+                self.extract_dir, r, on_abort=self._on_abort
+            )
+        except Exception as e:
+            logger.warning(f"[STREAM] demuxer init failed -> normal extraction ({e})")
+            self._demuxer = None
+            self._probed = True
+            return
+        self._probed = True
+        self.streaming_active = True
+        logger.info(f"[STREAM] flux-tendu engaged: {r.reason}")
+
+    def on_first_bytes(self, filename, head_bytes):
+        """Engine hook: a file's first >=64 KB are available. Probe eagerly."""
+        with self._router_lock:
+            if self.streaming_active or self._aborted or self._probed:
+                return
+            self._probe_and_engage(head_bytes)
+
+    def on_file_complete(self, file_path, filename):
+        """Engine hook: a volume finished downloading. Feed it to the demuxer.
+
+        Degraded path: if no on_first_bytes() ever fired, probe lazily here on
+        the first completed volume so the MP engine (which cannot cleanly fire
+        on_first_bytes) still benefits from streaming.
+        """
+        with self._router_lock:
+            if self._aborted:
+                return
+
+        # Read the volume bytes once OUTSIDE the lock (expensive I/O).
+        try:
+            data = Path(file_path).read_bytes()
+        except Exception as e:
+            self._on_abort(f"read: {e}")
+            return
+
+        with self._router_lock:
+            if self._aborted:
+                return
+
+            # Buffer every completed volume so nothing that arrives before
+            # engagement is lost (idempotent per path).
+            if file_path not in self._fed_paths and not any(
+                p == file_path for p, _ in self._completed
+            ):
+                self._completed.append((file_path, filename))
+
+            # Degraded path: lazy probe on the first completed volume. A
+            # continuation volume leaves us un-engaged (it is not the first
+            # volume); we keep it buffered and wait for volume 0.
+            if not self._probed and not self.streaming_active:
+                self._probe_and_engage(data[:65536])
+
+            if not self.streaming_active or self._aborted or self._demuxer is None:
+                return
+
+            # Engaged: replay every buffered-but-unfed volume. The demuxer orders
+            # by index, so completion order does not matter.
+            self._feed_buffered()
+
+    def _feed_buffered(self) -> None:
+        """Feed all buffered, not-yet-fed volumes to the demuxer. Must hold the
+        lock. Ordering is the demuxer's job (it buffers by index), so volumes are
+        fed in completion order with their filename-derived index."""
+        from src.core.ram_rar import rar_volume_index_from_filename
+
+        for path, fname in self._completed:
+            if path in self._fed_paths or self._aborted:
+                continue
+            try:
+                data = Path(path).read_bytes()
+            except Exception as e:
+                self._on_abort_locked(f"read: {e}")
+                return
+            self._fed_paths.add(path)
+            vidx = rar_volume_index_from_filename(fname)
+            try:
+                if vidx is not None:
+                    # Real .rNN / .partN name → explicit order (works for RAR4).
+                    self._demuxer.add_volume(data, vidx)
+                else:
+                    # Obfuscated name → header-derived ordering (RAR5 ok; RAR4
+                    # then aborts to normal extraction).
+                    self._demuxer.add_volume(data)
+            except Exception as e:
+                self._on_abort_locked(f"add_volume: {e}")
+                return
+
+    def _on_abort_locked(self, reason):
+        """Inner abort: sets state. Must be called while holding _router_lock."""
+        self._aborted = True
+        self.streaming_active = False
+        logger.warning(f"[STREAM] aborted -> fallback ({reason})")
+
+    def _on_abort(self, reason):
+        """Demuxer/feed abort hook: disengage streaming -> caller falls back."""
+        with self._router_lock:
+            self._on_abort_locked(reason)
+
+    def finalize(self) -> bool:
+        """Return True iff streaming produced the full, CRC-verified output.
+
+        False means the caller must run the existing extraction path unchanged.
+        """
+        if not self.streaming_active or self._aborted or self._demuxer is None:
+            return False
+        try:
+            result = self._demuxer.finalize()
+        except Exception as e:
+            logger.warning(f"[STREAM] finalize error -> fallback ({e})")
+            return False
+        return bool(result.ok)
+
+
 class PostProcessor:
     """
     Ultra-fast post-processor for downloaded NZB content.
@@ -1510,9 +1934,10 @@ class PostProcessor:
         ]
 
         par2_paths = [
-            str(bundled / 'par2j64.exe'),  # Bundled (priority!)
+            str(bundled / 'par2.exe'),     # Bundled par2cmdline-turbo (priority!)
+            str(bundled / 'par2j64.exe'),  # Bundled MultiPar (fallback)
             r"par2.exe",  # In PATH
-            r"C:\Users\Symphoenix\AppData\Local\MultiPar\par2j64.exe",
+            str(Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "MultiPar" / "par2j64.exe"),
             r"C:\Program Files\Spotnet\SABnzbd\win\par2\par2.exe",
             r"C:\Program Files\MultiPar\par2j64.exe",
             r"C:\Program Files (x86)\MultiPar\par2j64.exe",
@@ -1600,7 +2025,7 @@ class PostProcessor:
                 pass
 
     @staticmethod
-    def parse_nzb_metadata(nzb_path: Path) -> NZBMetadata:
+    def parse_nzb_metadata(nzb_path: Path, overview: Optional[NZBOverview] = None) -> NZBMetadata:
         """
         Parse NZB file for metadata including password.
 
@@ -1612,66 +2037,14 @@ class PostProcessor:
         metadata = NZBMetadata()
 
         try:
-            tree = ET.parse(nzb_path)
-            root = tree.getroot()
-
-            # Handle namespace
-            ns = {'nzb': 'http://www.newzbin.com/DTD/2003/nzb'}
-
-            # Try with namespace
-            for meta in root.findall('.//nzb:meta', ns):
-                meta_type = meta.get('type', '').lower()
-                value = meta.text.strip() if meta.text else ''
-
-                if meta_type == 'password':
-                    metadata.password = value
-                elif meta_type == 'name':
-                    metadata.title = value
-                elif meta_type == 'category':
-                    metadata.category = value
-
-            # Try without namespace (some NZBs don't use it)
-            for meta in root.findall('.//meta'):
-                meta_type = meta.get('type', '').lower()
-                value = meta.text.strip() if meta.text else ''
-
-                if meta_type == 'password' and not metadata.password:
-                    metadata.password = value
-                elif meta_type == 'name' and not metadata.title:
-                    metadata.title = value
-                elif meta_type == 'category' and not metadata.category:
-                    metadata.category = value
-
-            # Extract title from filename if not in metadata
-            if not metadata.title:
-                metadata.title = nzb_path.stem
-
-            # Extract filenames from NZB <file> elements
-            # Try with namespace first
-            file_elements_ns = root.findall('.//nzb:file', ns)
-            logger.debug(f"Found {len(file_elements_ns)} <file> elements with namespace")
-
-            for file_elem in file_elements_ns:
-                subject = file_elem.get('subject', '')
-                # Extract filename from subject (usually in quotes or after yEnc)
-                filename = _extract_filename_from_subject(subject)
+            overview = overview if overview is not None else scan_nzb(nzb_path)
+            metadata.password = overview.meta.get("password", "")
+            metadata.title = overview.meta.get("name") or nzb_path.stem
+            metadata.category = overview.meta.get("category", "")
+            for item in overview.files:
+                filename = _extract_filename_from_subject(item.subject)
                 if filename:
                     metadata.filenames.append(filename)
-                elif subject:
-                    logger.debug(f"Could not extract filename from subject: {subject[:80]}...")
-
-            # Try without namespace
-            if not metadata.filenames:
-                file_elements_no_ns = root.findall('.//file')
-                logger.debug(f"Found {len(file_elements_no_ns)} <file> elements without namespace")
-
-                for file_elem in file_elements_no_ns:
-                    subject = file_elem.get('subject', '')
-                    filename = _extract_filename_from_subject(subject)
-                    if filename:
-                        metadata.filenames.append(filename)
-                    elif subject:
-                        logger.debug(f"Could not extract filename from subject: {subject[:80]}...")
 
             # Detect if NZB contains archive files
             archive_extensions = {'.rar', '.zip', '.7z', '.tar', '.gz'}
@@ -1809,6 +2182,42 @@ class PostProcessor:
 
         return first_parts
 
+    def _par2_quick_check(self, par2_files: List[Path], directory: Path) -> bool:
+        """True when every file protected by the recovery set(s) is on disk in
+        ``directory`` under its real name with its exact size. No hashing: the
+        caller only uses this when the download already proved every article
+        intact. Any doubt (unreadable PAR2, missing/misnamed/short file) returns
+        False so the real PAR2 pass runs."""
+        from .par2_runner import par2_listed_files_present
+        mains = [p for p in par2_files if '.vol' not in p.name.lower()] or par2_files[:1]
+        for par2_file in mains:
+            ok, detail = par2_listed_files_present(par2_file, directory)
+            if not ok:
+                logger.info(f"PAR2 quick check declined ({par2_file.name}): {detail}")
+                return False
+            logger.info(f"PAR2 quick check OK ({par2_file.name}): {detail}")
+        logger.info("PAR2 pass skipped: clean download (all yEnc CRCs OK) and all files present")
+        return True
+
+    def _note_par2(self, result) -> None:
+        """Copy the latest PAR2 run's figures and reason into ``result``."""
+        r = getattr(self, "last_par2", None)
+        if r is None:
+            return
+        result.blocks_needed = r.blocks_needed
+        result.blocks_available = r.blocks_available
+        if r.code == "unrepairable":
+            result.reason_code = _fc.PAR2_UNREPAIRABLE
+        elif r.code == "stopped":
+            result.reason_code = _fc.STOPPED
+
+    @staticmethod
+    def _has_files(path) -> bool:
+        try:
+            return any(p.is_file() for p in Path(path).rglob("*"))
+        except OSError:
+            return False
+
     def verify_par2(self, par2_file: Path, repair: bool = True) -> Tuple[bool, bool, str]:
         """
         Verify files using PAR2.
@@ -1828,46 +2237,22 @@ class PostProcessor:
         self._report_progress(f"Verifying: {par2_file.name}", 0)
 
         try:
-            # Build command
-            cmd = [
-                self.par2_path,
-                'verify' if not repair else 'repair',
-                '-q',  # Quiet (less output)
-                f'-t{self.threads}',  # Threads (if supported)
-                str(par2_file)
-            ]
-
-            logger.info(f"Running PAR2: {' '.join(cmd)}")
-            start_time = time.time()
-
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                cwd=str(par2_file.parent),
-                timeout=3600,  # 1 hour max
-                creationflags=SUBPROCESS_FLAGS  # Hide console window
-            )
-
-            elapsed = time.time() - start_time
-
-            # Parse result
-            if result.returncode == 0:
-                logger.info(f"PAR2 verification OK ({elapsed:.1f}s)")
-                return True, False, f"Verified OK ({elapsed:.1f}s)"
-            elif result.returncode == 1 and repair:
-                # Repaired
+            # The tool-specific command line and exit-code reading live in
+            # par2_runner (par2j and par2cmdline are not compatible).
+            from .par2_runner import run_par2_detailed
+            # 0 = tuned by par2_runner.tune_par2 (the app may set explicit values)
+            r = run_par2_detailed(
+                self.par2_path, par2_file, repair=repair,
+                threads=int(getattr(self, "par2_threads", 0) or 0),
+                memory_mb=int(getattr(self, "par2_memory_mb", 0) or 0), timeout=3600,
+                on_event=getattr(self, "par2_event_cb", None),
+                should_stop=lambda: bool(getattr(self, "_stop_requested", False)))
+            self.last_par2 = r                  # structured outcome of the latest run
+            if r.repaired:
                 self._current_status = PostProcessStatus.REPAIRING
-                logger.info(f"PAR2 repair completed ({elapsed:.1f}s)")
-                return True, True, f"Repaired ({elapsed:.1f}s)"
-            else:
-                # Failed
-                error_msg = result.stderr or result.stdout or "Unknown error"
-                logger.error(f"PAR2 failed: {error_msg}")
-                return False, False, f"Failed: {error_msg[:200]}"
-
-        except subprocess.TimeoutExpired:
-            return False, False, "PAR2 verification timed out"
+            if r.code in ("not_started", "timeout", "stopped"):
+                return False, False, r.message
+            return r.verified, r.repaired, f"{r.message} ({r.seconds:.1f}s)"
         except Exception as e:
             logger.error(f"PAR2 error: {e}")
             return False, False, f"Error: {e}"
@@ -1893,14 +2278,46 @@ class PostProcessor:
         Returns:
             Tuple of (success, files_extracted, message)
         """
-        if not self.sevenzip_path:
-            return False, 0, "7-Zip not available"
-
         self._current_status = PostProcessStatus.EXTRACTING
         self._report_progress(f"Extracting: {archive.name}", base_progress)
 
         out_dir = output_dir or self.extract_dir
         out_dir.mkdir(parents=True, exist_ok=True)
+
+        if self._stop_requested:
+            return False, 0, "Cancelled"
+
+        # RAR sets: UnRAR DLL straight into the unbuffered sequential writer.
+        # Final outcomes (ok / cancelled / wrong password) return here; anything
+        # else falls through to the 7z path below, from a clean destination.
+        def _unrar_progress(msg: str, pct: float) -> None:
+            self._report_progress(
+                msg, base_progress + (progress_range * pct / 100) if pct >= 0 else -1)
+
+        # Bytes really written (all archives of this run), for whoever shows them.
+        bytes_base = int(getattr(self, "_extract_bytes_base", 0) or 0)
+        last = [0, 0]
+
+        def _unrar_bytes(done: int, announced: int) -> None:
+            last[0], last[1] = done, announced
+            cb = getattr(self, "extract_bytes_cb", None)
+            if cb is not None:
+                cb(bytes_base + done, bytes_base + max(done, announced))
+
+        streamed = try_streaming_extract(
+            self.sevenzip_path, archive, out_dir, password,
+            stop_flag=lambda: self._stop_requested,
+            on_progress=_unrar_progress, on_bytes=_unrar_bytes, threads=self.threads)
+        if streamed is not None:
+            ok, files_count, msg = streamed
+            if ok:
+                self._extract_bytes_base = bytes_base + last[0]
+                self._report_progress(f"Extracted: {files_count} files",
+                                      base_progress + progress_range)
+            return streamed
+
+        if not self.sevenzip_path:
+            return False, 0, "7-Zip not available"
 
         # Count existing files BEFORE extraction to compute delta
         existing_files = set(f for f in out_dir.rglob('*') if f.is_file())
@@ -1943,6 +2360,7 @@ class PostProcessor:
                 creationflags=SUBPROCESS_FLAGS,
                 bufsize=1  # Line buffered
             )
+            child_procs.adopt(process)
 
             # Read output in real-time
             output_lines = []
@@ -2669,10 +3087,17 @@ class PostProcessor:
         password: Optional[str] = None,
         early_par2_result: Optional[Tuple[bool, bool, str]] = None,
         direct_to_destination: bool = False,
-        skip_extraction: bool = False
+        skip_extraction: bool = False,
+        download_clean: bool = False,
+        nzb_metadata: Optional[NZBMetadata] = None,
     ) -> PostProcessResult:
         """
         Full post-processing pipeline.
+
+        ``download_clean``: the downloader proved every article intact (none
+        missing, every yEnc CRC32 checked and matching). Combined with a
+        name+size match against the PAR2 file list, that makes the full PAR2
+        pass redundant, so it is skipped (see ``_par2_quick_check``).
 
         1. Parse NZB for password (if provided)
         2. Find and verify PAR2 files (or use early result from streaming PAR2)
@@ -2701,14 +3126,11 @@ class PostProcessor:
 
         try:
             self._stop_requested = False
-            metadata = NZBMetadata()  # Default empty metadata
-
-            # Step 1: Parse NZB metadata for password
-            if nzb_path and nzb_path.exists():
-                metadata = self.parse_nzb_metadata(nzb_path)
-                if metadata.password and not password:
-                    password = metadata.password
-                    logger.info(f"Using password from NZB: ***")
+            metadata = nzb_metadata
+            if metadata is None:
+                metadata = self.parse_nzb_metadata(nzb_path) if nzb_path and nzb_path.exists() else NZBMetadata()
+            if metadata.password and not password:
+                password = metadata.password
 
             # Step 2: PAR2 verification (use early result if available)
             # Filter by release title to avoid mixing with other downloads in temp dir
@@ -2733,6 +3155,7 @@ class PostProcessor:
                         result.par2_verified = verified
                         result.par2_repaired = repaired
 
+                        self._note_par2(result)
                         if not verified:
                             result.status = PostProcessStatus.FAILED
                             result.message = f"PAR2 repair failed: {msg}"
@@ -2746,6 +3169,12 @@ class PostProcessor:
                         result.errors.append(msg)
                         return result
 
+            elif par2_files and download_clean and self._par2_quick_check(par2_files, src_dir):
+                # Transfer proven intact + every protected file present under its
+                # real name and size: nothing for PAR2 to repair or rename.
+                result.par2_verified = True
+                self._report_progress("PAR2: quick check OK (clean download)", 40)
+
             elif par2_files:
                 # No early result - run full verification
                 self._report_progress("Starting PAR2 verification...", 10)
@@ -2754,6 +3183,7 @@ class PostProcessor:
                 verified, repaired, msg = self.verify_par2(main_par2)
                 result.par2_verified = verified
                 result.par2_repaired = repaired
+                self._note_par2(result)
 
                 if not verified:
                     result.status = PostProcessStatus.FAILED
@@ -2769,6 +3199,7 @@ class PostProcessor:
             if self._stop_requested:
                 result.status = PostProcessStatus.FAILED
                 result.message = "Cancelled"
+                result.reason_code = _fc.STOPPED
                 return result
 
             # Step 3: Smart extraction (handles ZIP→RAR→content)
@@ -2854,6 +3285,11 @@ class PostProcessor:
                     except Exception:
                         pass
 
+                    # Unified final-write phase = the pure extraction.
+                    result.final_kind = "extraction"
+                    result.final_write_bytes = result.extracted_bytes
+                    result.final_write_s = result.extraction_duration_seconds
+
                     # Copy NFO files if not already in extracted content
                     # Pass NZB filenames to only copy NFOs from this specific download
                     nzb_filenames = set(metadata.filenames) if metadata.filenames else None
@@ -2865,6 +3301,11 @@ class PostProcessor:
                     if total_files == 0:
                         result.status = PostProcessStatus.FAILED
                         result.message = f"Extraction failed: {msg}"
+                        result.reason_code = (_fc.STOPPED if self._stop_requested
+                                              else _fc.classify_extract_failure(msg))
+                        if result.reason_code == _fc.DISK_FULL:
+                            result.disk = _fc.disk_of(self.extract_dir)
+                        result.dest_touched = self._has_files(self.extract_dir / release_name)
                         return result
             else:
                 # No archives - check for media files
@@ -2941,6 +3382,9 @@ class PostProcessor:
             result.status = PostProcessStatus.FAILED
             result.message = f"Error: {e}"
             result.errors.append(str(e))
+            if _fc.is_disk_full(e):
+                result.reason_code = _fc.DISK_FULL
+                result.disk = _fc.disk_of(getattr(e, "filename", None)) or _fc.disk_of(self.extract_dir)
 
         result.duration_seconds = time.time() - start_time
         return result

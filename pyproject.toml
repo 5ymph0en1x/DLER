@@ -1,58 +1,33 @@
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
 [project]
 name = "dler"
-version = "2.0.0"
-description = "High-performance NZB downloader with elegant TUI for Windows"
+version = "3.0.0"
+description = "Windows NZB downloader with a Tk interface and a free-threaded NNTP engine"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.14,<3.15"
 license = "MIT"
 keywords = ["nzb", "usenet", "downloader", "nntp", "windows"]
-authors = [{ name = "dler" }]
-classifiers = [
-    "Development Status :: 4 - Beta",
-    "Environment :: Console",
-    "Intended Audience :: End Users/Desktop",
-    "License :: OSI Approved :: MIT License",
-    "Operating System :: Microsoft :: Windows",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Topic :: Internet",
-]
+authors = [{ name = "DLER contributors" }]
 dependencies = [
-    "aiofiles>=23.2.1",
-    "rich>=13.7.0",
-    "textual>=0.47.0",
-    "lxml>=5.1.0",
-    "msgpack>=1.0.7",
-    "orjson>=3.9.0",
-    "numpy>=1.26.0",
-    "diskcache>=5.6.0",
-    # PySide6 GUI dependencies
-    "PySide6>=6.6.0",
-    "qasync>=0.27.0",
-    "pyqtgraph>=0.13.0",
-    # TKinter GUI (tk_main.py) runtime — required for the dark theme, drag-and-drop, logo
-    "TKinterModernThemes>=1.10.0",
-    "tkinterdnd2>=0.4.2",
-    "Pillow>=10.0.0",
+    "diskcache==5.6.3",
+    "numpy==2.5.0",
+    "pillow==12.2.0",
+    "pycryptodomex==3.23.0",
+    "pystray==0.19.5",
+    "six==1.17.0",
+    "tkinterdnd2==0.5.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0", "black", "ruff", "mypy"]
+build = [
+    "altgraph==0.17.5",
+    "packaging==26.2",
+    "pefile==2024.8.26",
+    "pyinstaller==6.21.0",
+    "pyinstaller-hooks-contrib==2026.6",
+    "pywin32-ctypes==0.2.3",
+    "setuptools==82.0.1",
+]
 
-[project.scripts]
-dler = "dler.main:main"
-
-[tool.hatch.build.targets.wheel]
-packages = ["src"]
-
-[tool.ruff]
-line-length = 100
-target-version = "py311"
-
-[tool.mypy]
-python_version = "3.11"
-strict = true
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]

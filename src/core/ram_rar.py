@@ -24,6 +24,7 @@ import ctypes.wintypes as wintypes
 import logging
 import mmap
 import os
+import re
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -703,14 +704,9 @@ def extract_multipart_rar_from_memory(
     presorted: bool = False
 ) -> Dict[str, bytes]:
     """
-    Extract multi-part RAR archive 100% in RAM.
+    Extract a multi-part RAR archive to memory.
 
-    Uses native C++ MultiVolumeRamExtractor for TRUE intra-RAM extraction:
-    - Only ONE volume is written to temp file at a time
-    - UCM_CHANGEVOLUME callback loads next volume on-demand from RAM
-    - Minimal I/O compared to writing ALL temp files upfront
-
-    Falls back to Python implementation if native module unavailable.
+    Volumes are ordered before they are passed to UnRAR.
 
     Args:
         parts: Dictionary mapping part filename to data
@@ -726,7 +722,6 @@ def extract_multipart_rar_from_memory(
         return {}
 
     # === STEP 1: DETECT AND SORT VOLUMES ===
-    # This must happen BEFORE trying native extractor
     filenames = [Path(name).name.lower() for name in parts.keys()]
     is_modern = any(re.search(r'\.part\d+\.rar$', f) for f in filenames)
     is_oldstyle = any(re.search(r'\.[rs]\d{2}$', f) for f in filenames)
@@ -788,57 +783,7 @@ def extract_multipart_rar_from_memory(
 
     logger.info(f"[RAM RAR] First: {Path(sorted_parts[0][0]).name}, Last: {Path(sorted_parts[-1][0]).name}")
 
-    # === STEP 2: TRY NATIVE MULTIVOLUME EXTRACTOR ===
-    # This is TRUE intra-RAM: only one volume in temp file at a time
-    try:
-        # Try to import native module (compiled C++ with pybind11)
-        # Must use importlib to avoid importing ourselves (this file is also ram_rar.py!)
-        import importlib.util
-        import sys
-        native_path = Path(__file__).parent.parent / "native"
-        # Find the .pyd matching current Python version (e.g., cp314 for Python 3.14)
-        py_ver = f"cp{sys.version_info.major}{sys.version_info.minor}"
-        pyd_files = list(native_path.glob(f"ram_rar.{py_ver}*.pyd"))
-        if not pyd_files:
-            # Fallback: try any version
-            pyd_files = list(native_path.glob("ram_rar.*.pyd"))
-        if not pyd_files:
-            raise ImportError("Native ram_rar.pyd not found")
-        spec = importlib.util.spec_from_file_location("ram_rar", pyd_files[0])
-        native_rar = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(native_rar)
-
-        if hasattr(native_rar, 'MultiVolumeRamExtractor'):
-            logger.info(f"[RAM RAR] Using NATIVE MultiVolumeRamExtractor ({len(sorted_parts)} volumes)")
-
-            # Create extractor and add volumes IN SORTED ORDER
-            extractor = native_rar.MultiVolumeRamExtractor()
-            total_bytes = 0
-            for name, data in sorted_parts:
-                data_bytes = data if isinstance(data, bytes) else bytes(data)
-                total_bytes += len(data_bytes)
-                extractor.add_volume(name, data_bytes)
-
-            logger.info(f"[RAM RAR] NATIVE: {len(sorted_parts)} volumes, {total_bytes / 1024 / 1024:.1f} MB")
-
-            if password:
-                extractor.set_password(password)
-
-            # Extract - TRUE 100% RAM (only 1 temp file at a time)
-            result = extractor.extract_all()
-
-            if result:
-                logger.info(f"[RAM RAR] NATIVE extraction complete: {len(result)} files")
-                return result
-            else:
-                error = extractor.get_last_error()
-                logger.warning(f"[RAM RAR] Native extraction failed: {error}, falling back to Python impl")
-    except ImportError:
-        logger.debug("[RAM RAR] Native ram_rar module not available, using Python implementation")
-    except Exception as e:
-        logger.warning(f"[RAM RAR] Native extraction error: {e}, falling back to Python impl")
-
-    # === STEP 3: FALLBACK TO PYTHON IMPLEMENTATION ===
+    # Prepare the volumes for UnRAR.
 
     # Write all volumes to temp files with TEMPORARY attribute (stays in RAM cache)
     temp_dir = Path(tempfile.mkdtemp(prefix='dler_rar_'))
@@ -933,6 +878,27 @@ def _set_temp_attribute(path: Path) -> None:
 
 
 @dataclass
+class RarFileEntry:
+    """Per-file metadata extracted from a RAR volume header.
+
+    ``data_offset`` is the byte offset of this entry's packed data **within
+    the volume bytes** passed to ``parse_rar_volume_info``.
+
+    ``method == 0x30`` (RAR4) or ``0`` (RAR5) means stored (no compression).
+    """
+    name: str
+    method: int
+    packed_size: int
+    unpacked_size: int
+    crc32: int
+    data_offset: int          # offset of packed data within the volume bytes
+    encrypted: bool = False
+    split_before: bool = False
+    split_after: bool = False
+    has_crc: bool = True       # False = no CRC32 field (e.g. RAR5 -htb / BLAKE2-only)
+
+
+@dataclass
 class RarVolumeInfo:
     """
     Complete metadata about a RAR volume extracted from headers.
@@ -961,6 +927,9 @@ class RarVolumeInfo:
     is_solid: bool = False
     is_encrypted: bool = False
     has_recovery: bool = False
+
+    # Per-file entries populated by _parse_rar4/5_volume_info
+    files: list = field(default_factory=list)
 
 
 def parse_rar_volume_info(data: bytes) -> RarVolumeInfo:
@@ -1040,6 +1009,33 @@ def _parse_rar5_volume_info(data: bytes, info: RarVolumeInfo) -> None:
                 break
             pos += vlen
 
+            # Peek the data-area size WITHOUT advancing pos. The next-header
+            # advance must skip BOTH the header AND its data area: RAR5
+            # header_size covers only type+flags+body+extra-area, NOT the packed
+            # data area (whose size is the 0x0002 vint, located after the
+            # optional 0x0001 extra-area-size vint). This mirrors RAR4's
+            # `pos += head_size + add_size`. Omitting it desyncs the walk after
+            # the FIRST file/service header that carries data — collapsing a
+            # multi-file archive to a single parsed entry.
+            data_area_size = 0
+            _peek = pos
+            if header_flags & 0x0001:
+                _eas, _vl = _read_vint(data, _peek)
+                _peek = _peek + _vl if _vl > 0 else -1
+            if _peek >= 0 and (header_flags & 0x0002):
+                _ds, _vl = _read_vint(data, _peek)
+                if _vl > 0:
+                    data_area_size = _ds
+
+            # === Archive Encryption Header (type 4) — `rar a -hp<pwd>` ===
+            # Everything after this header (main header, file headers, data) is
+            # AES ciphertext. Walking it as headers either finds nothing or
+            # decodes random bytes into a bogus "file header" (garbage name,
+            # garbage sizes), so stop here and flag the archive.
+            if header_type == 4:
+                info.is_encrypted = True
+                break
+
             # === Main Archive Header (type 1) ===
             if header_type == 1:
                 # Skip extra area size if present (header_flags & 0x0001)
@@ -1087,16 +1083,140 @@ def _parse_rar5_volume_info(data: bytes, info: RarVolumeInfo) -> None:
             # === File Header (type 2) - check first file for SPLIT flags ===
             elif header_type == 2:
                 # General header flags for file:
+                # 0x0002: Data area size is present (= packed data present)
                 # 0x0008: Data area continuing from previous volume (SPLIT_BEFORE)
                 # 0x0010: Data area continuing in next volume (SPLIT_AFTER)
-                info.first_file_split_before = bool(header_flags & 0x0008)
-                info.first_file_split_after = bool(header_flags & 0x0010)
+                split_before5 = bool(header_flags & 0x0008)
+                split_after5 = bool(header_flags & 0x0010)
+
+                if not info.files:
+                    info.first_file_split_before = split_before5
+                    info.first_file_split_after = split_after5
 
                 # First volume won't have SPLIT_BEFORE on first file
-                if not info.first_file_split_before and info.is_multivolume:
+                if not split_before5 and info.is_multivolume:
                     info.is_first_volume = True
                     if info.volume_number < 0:
                         info.volume_number = 0
+
+                # --- Parse FILE body for RarFileEntry ---
+                # pos is now at the file-specific body (after type+flags vints).
+                # Body fields (in order, presence governed by flags):
+                #   data_area_size (vint)  - present when header_flags & 0x0002
+                #   file_flags     (vint)
+                #   unpacked_size  (vint)  - present when ~file_flags & 0x0008
+                #   attributes     (vint)
+                #   mtime          (uint32) - present when file_flags & 0x0002
+                #   data_crc32     (uint32) - present when file_flags & 0x0004
+                #   compression_info (vint) bits 6..8 = method (0=store)
+                #   host_os        (vint)
+                #   name_length    (vint)
+                #   name           (bytes)
+                # data_offset = header_start + header_size (data follows entire header)
+                try:
+                    fpos = pos  # pos is already past type+flags
+                    # Skip the ExtraAreaSize vint when present. In RAR5 the extra
+                    # area size field sits between the common header flags and the
+                    # data size field (the extra-area BYTES live at the end of the
+                    # header). The MAIN_HEAD above already skips it; the FILE_HEADER
+                    # must too, or every body field below is read 1 vint too early —
+                    # real archives carry an extra area (hi-res time, BLAKE2, …) so
+                    # this is not an edge case. See RAR 5.0 technote, "extra_size".
+                    extra_size5 = 0
+                    if header_flags & 0x0001:
+                        extra_size5, vl = _read_vint(data, fpos)
+                        if vl <= 0:
+                            raise ValueError("bad extra_area_size vint")
+                        fpos += vl
+                    packed_size5 = 0
+                    if header_flags & 0x0002:  # data area size present
+                        packed_size5, vl = _read_vint(data, fpos)
+                        if vl <= 0:
+                            raise ValueError("bad data_area_size vint")
+                        fpos += vl
+                    # file_flags
+                    file_flags5, vl = _read_vint(data, fpos)
+                    if vl <= 0:
+                        raise ValueError("bad file_flags vint")
+                    fpos += vl
+                    # unpacked_size (present when ~file_flags & 0x0008)
+                    unp_size5 = 0
+                    if not (file_flags5 & 0x0008):
+                        unp_size5, vl = _read_vint(data, fpos)
+                        if vl <= 0:
+                            raise ValueError("bad unpacked_size vint")
+                        fpos += vl
+                    # attributes
+                    _, vl = _read_vint(data, fpos)
+                    if vl <= 0:
+                        raise ValueError("bad attributes vint")
+                    fpos += vl
+                    # mtime (uint32, present when file_flags & 0x0002)
+                    if file_flags5 & 0x0002:
+                        fpos += 4
+                    # data_crc32 (uint32, present when file_flags & 0x0004).
+                    # Spec: file flag 0x0004 = "CRC32 field is present" (present
+                    # when SET) — same positive polarity as 0x0002 (mtime) above.
+                    # The previous `if not (...)` was inverted and shifted every
+                    # subsequent field on real archives (CRC is almost always set).
+                    crc32_5 = 0
+                    if file_flags5 & 0x0004:
+                        if fpos + 4 <= len(data):
+                            crc32_5 = int.from_bytes(data[fpos:fpos+4], 'little')
+                        fpos += 4
+                    # compression_info vint (per RAR5 spec):
+                    #   bits 0..5 = version, bit 6 (0x40) = solid,
+                    #   bits 7..9 = method (0=store), bits 10..13 = dict size
+                    comp_info, vl = _read_vint(data, fpos)
+                    if vl <= 0:
+                        raise ValueError("bad compression_info vint")
+                    fpos += vl
+                    method5 = (comp_info >> 7) & 0x7
+                    # host_os
+                    _, vl = _read_vint(data, fpos)
+                    if vl <= 0:
+                        raise ValueError("bad host_os vint")
+                    fpos += vl
+                    # name_length + name
+                    name_len5, vl = _read_vint(data, fpos)
+                    if vl <= 0:
+                        raise ValueError("bad name_length vint")
+                    fpos += vl
+                    name5 = data[fpos:fpos + name_len5].decode('utf-8', errors='replace')
+                    # data_offset = header_start + header_size (data area follows)
+                    data_off5 = header_start + header_size
+                    # File-data encryption (`rar a -p<pwd>`, headers left readable)
+                    # is an extra-area record of type 0x01. The extra area is the
+                    # last `extra_size5` bytes of the header: [size vint][type vint][data].
+                    encrypted5 = False
+                    if extra_size5 > 0:
+                        epos = data_off5 - extra_size5
+                        eend = min(data_off5, len(data))
+                        while 0 <= epos < eend:
+                            rec_size, vl = _read_vint(data, epos)
+                            if vl <= 0 or rec_size <= 0:
+                                break
+                            rec_type, tvl = _read_vint(data, epos + vl)
+                            if tvl <= 0:
+                                break
+                            if rec_type == 0x01:
+                                encrypted5 = True
+                                break
+                            epos += vl + rec_size
+                    info.files.append(RarFileEntry(
+                        name=name5,
+                        method=method5,
+                        packed_size=packed_size5,
+                        unpacked_size=unp_size5,
+                        crc32=crc32_5,
+                        data_offset=data_off5,
+                        encrypted=encrypted5,
+                        split_before=split_before5,
+                        split_after=split_after5,
+                        has_crc=bool(file_flags5 & 0x0004),
+                    ))
+                except Exception as fe5:
+                    logger.debug(f"[RAR5] FILE body parse error: {fe5}")
 
             # === End of Archive Header (type 5) ===
             elif header_type == 5:
@@ -1111,8 +1231,8 @@ def _parse_rar5_volume_info(data: bytes, info: RarVolumeInfo) -> None:
                     info.is_last_volume = True
                 break  # End of archive reached
 
-            # Skip to next header
-            pos = header_start + header_size
+            # Skip to next header: past the header AND its packed data area.
+            pos = header_start + header_size + data_area_size
 
     except Exception as e:
         logger.debug(f"[RAR5] Parse error: {e}")
@@ -1175,15 +1295,66 @@ def _parse_rar4_volume_info(data: bytes, info: RarVolumeInfo) -> None:
                 # 0x0002: LHD_SPLIT_AFTER - file continued in next volume
                 # 0x0004: LHD_PASSWORD - file encrypted
 
-                info.first_file_split_before = bool(head_flags & 0x0001)
-                info.first_file_split_after = bool(head_flags & 0x0002)
+                split_before = bool(head_flags & 0x0001)
+                split_after = bool(head_flags & 0x0002)
+                encrypted = bool(head_flags & 0x0004)
+
+                if not info.files:
+                    # Only set legacy split fields from the first file entry
+                    info.first_file_split_before = split_before
+                    info.first_file_split_after = split_after
 
                 # First volume won't have SPLIT_BEFORE on first file
-                if not info.first_file_split_before and info.is_multivolume:
+                if not split_before and info.is_multivolume:
                     if not info.is_first_volume:
                         info.is_first_volume = True
                         if info.volume_number < 0:
                             info.volume_number = 0
+
+                # --- Parse FILE_HEAD body for RarFileEntry ---
+                # Body layout after the 7-byte base header (pos+7):
+                #   PACK_SIZE  (4) = also ADD_SIZE (packed data size)
+                #   UNP_SIZE   (4)
+                #   HOST_OS    (1)
+                #   FILE_CRC   (4)
+                #   FTIME      (4)
+                #   UNP_VER    (1)
+                #   METHOD     (1)
+                #   NAME_SIZE  (2)
+                #   ATTR       (4)
+                #   NAME       (NAME_SIZE bytes)
+                try:
+                    body_start = pos + 7  # after CRC16+TYPE+FLAGS+SIZE
+                    if body_start + 25 <= len(data):  # need at least fixed fields
+                        # PACK_SIZE only encodes packed data when LONG_BLOCK (0x8000)
+                        # is set (ADD_SIZE present). Otherwise no data follows.
+                        if head_flags & 0x8000:
+                            pack_size = int.from_bytes(data[body_start:body_start+4], 'little')
+                        else:
+                            pack_size = 0
+                        unp_size = int.from_bytes(data[body_start+4:body_start+8], 'little')
+                        file_crc = int.from_bytes(data[body_start+9:body_start+13], 'little')
+                        method = data[body_start+18]
+                        name_size = int.from_bytes(data[body_start+19:body_start+21], 'little')
+                        name_start = body_start + 25
+                        name_end = name_start + name_size
+                        if name_end <= len(data):
+                            file_name = data[name_start:name_end].decode('utf-8', errors='replace')
+                            # data_offset = start of block + head_size (data follows header)
+                            data_off = pos + head_size
+                            info.files.append(RarFileEntry(
+                                name=file_name,
+                                method=method,
+                                packed_size=pack_size,
+                                unpacked_size=unp_size,
+                                crc32=file_crc,
+                                data_offset=data_off,
+                                encrypted=encrypted,
+                                split_before=split_before,
+                                split_after=split_after,
+                            ))
+                except Exception as fe:
+                    logger.debug(f"[RAR4] FILE_HEAD parse error: {fe}")
 
             # === End of Archive (0x7b) ===
             elif head_type == 0x7b:
@@ -1297,6 +1468,35 @@ def is_last_rar_volume(data: bytes) -> bool:
         return True
 
     return info.is_last_volume
+
+
+def rar_volume_index_from_filename(name: str) -> Optional[int]:
+    """Return a 0-based volume ordinal parsed from a RAR volume filename, or None.
+
+    RAR4 carries no per-volume ordinal in its headers (it orders by filename), so
+    the single-process Router uses this to feed ``StreamingDemuxer.add_volume``.
+    The drain maps global NZB indices to the same ordinals. Recognises both
+    schemes:
+
+      old:  name.rar (0), name.r00 (1), name.r01 (2), ...
+      new:  name.part1.rar (0), name.part2.rar (1), name.part01.rar (0), ...
+
+    Returns ``None`` for names with no recognisable volume number (e.g. a fully
+    obfuscated download name); the caller then declines to order by filename.
+    """
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    # New scheme: ...partN.rar — check first, it also ends in ".rar".
+    m = re.search(r"\.part(\d+)\.rar$", base)
+    if m:
+        return max(0, int(m.group(1)) - 1)
+    # Old scheme first volume: ...rar
+    if base.endswith(".rar"):
+        return 0
+    # Old-style numbering rolls from r99 to s00, through z99.
+    m = re.search(r"\.([r-z])(\d{2,})$", base)
+    if m:
+        return (ord(m.group(1)) - ord("r")) * 100 + int(m.group(2)) + 1
+    return None
 
 
 def _read_vint(data: bytes, offset: int) -> Tuple[int, int]:
@@ -1475,12 +1675,7 @@ def extract_multipart_rar_to_disk(
     """
     Extract multi-part RAR archive directly to disk.
 
-    Uses native C++ MultiVolumeRamExtractor for TRUE intra-RAM extraction:
-    - Only ONE volume is written to temp file at a time
-    - UCM_CHANGEVOLUME callback loads next volume on-demand from RAM
-    - Much faster than writing ALL temp files upfront
-
-    Falls back to Python implementation if native module unavailable.
+    Volumes are ordered before they are passed to UnRAR.
 
     Args:
         parts: Dictionary mapping part filename to data
@@ -1506,7 +1701,6 @@ def extract_multipart_rar_to_disk(
         logger.info(f"[RAM RAR] {len(parts)} parts - using pre-sorted order (encrypted headers)")
         sorted_parts = list(parts.items())
     else:
-        # This must happen BEFORE trying native extractor
         filenames = [Path(name).name.lower() for name in parts.keys()]
 
         is_modern = any(re.search(r'\.part\d+\.rar$', f) for f in filenames)
@@ -1564,51 +1758,7 @@ def extract_multipart_rar_to_disk(
 
     logger.info(f"[RAM RAR] First: {Path(sorted_parts[0][0]).name}, Last: {Path(sorted_parts[-1][0]).name}")
 
-    # === STEP 2: TRY NATIVE MULTIVOLUME EXTRACTOR ===
-    try:
-        # Try to import native module (compiled C++ with pybind11)
-        # Must use importlib to avoid importing ourselves (this file is also ram_rar.py!)
-        import importlib.util
-        import sys
-        native_path = Path(__file__).parent.parent / "native"
-        # Find the .pyd matching current Python version (e.g., cp314 for Python 3.14)
-        py_ver = f"cp{sys.version_info.major}{sys.version_info.minor}"
-        pyd_files = list(native_path.glob(f"ram_rar.{py_ver}*.pyd"))
-        if not pyd_files:
-            # Fallback: try any version
-            pyd_files = list(native_path.glob("ram_rar.*.pyd"))
-        if not pyd_files:
-            raise ImportError("Native ram_rar.pyd not found")
-        spec = importlib.util.spec_from_file_location("ram_rar", pyd_files[0])
-        native_rar = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(native_rar)
-
-        if hasattr(native_rar, 'MultiVolumeRamExtractor'):
-            logger.info(f"[RAM RAR] Using NATIVE MultiVolumeRamExtractor ({len(sorted_parts)} volumes) -> disk")
-
-            # Create extractor and add volumes IN SORTED ORDER
-            extractor = native_rar.MultiVolumeRamExtractor()
-            for name, data in sorted_parts:
-                extractor.add_volume(name, data)
-
-            if password:
-                extractor.set_password(password)
-
-            # Extract directly to disk (memory efficient)
-            count = extractor.extract_to_disk(str(extract_path))
-
-            if count > 0:
-                logger.info(f"[RAM RAR] NATIVE disk extraction complete: {count} files")
-                return count
-            else:
-                error = extractor.get_last_error()
-                logger.warning(f"[RAM RAR] Native disk extraction failed: {error}, falling back")
-    except ImportError:
-        logger.debug("[RAM RAR] Native ram_rar module not available")
-    except Exception as e:
-        logger.warning(f"[RAM RAR] Native extraction error: {e}, falling back")
-
-    # === STEP 3: FALLBACK TO PYTHON IMPLEMENTATION ===
+    # Prepare the volumes for UnRAR.
 
     # For multi-part RAR, UnRAR needs all volumes as files
     temp_dir = Path(tempfile.mkdtemp(prefix='dler_rar_'))

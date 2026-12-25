@@ -15,63 +15,48 @@ Key optimizations:
 - Zero-copy buffer operations where possible
 """
 
+import zlib
 from typing import Tuple, Optional
 from dataclasses import dataclass
 
-# NumPy is optional - only needed for Numba/fallback backends
+# NumPy is optional - only needed for the Numba/fallback backends. It is
+# imported BELOW, and only when the native decoder is unavailable: every spawned
+# download worker imports this module, and numpy costs ~150 ms per spawn (and
+# 27 MB of the frozen exe) for code that never runs when the native module is
+# present.
 HAS_NUMPY = False
 np = None
-try:
-    import numpy as np
-    HAS_NUMPY = True
-except ImportError:
-    pass
 
 # Try native C++ module first (fastest)
 NATIVE_AVAILABLE = False
 _native = None
 
 def _try_load_native():
-    """Try to load native C++ yEnc module from various locations."""
+    """Load the Windows decoder shipped alongside this package."""
     global NATIVE_AVAILABLE, _native
-    import sys
     from pathlib import Path
+    import sys
 
-    # Method 1: Direct import (if installed in Python path)
+    native_dir = str(Path(__file__).resolve().parents[1] / "native")
+    if native_dir not in sys.path:
+        sys.path.insert(0, native_dir)
     try:
         import yenc_turbo as native_mod
-        _native = native_mod
-        NATIVE_AVAILABLE = True
-        print("[TURBO] Native C++ yEnc decoder loaded!")
-        return True
     except ImportError:
-        pass
+        return False
+    _native = native_mod
+    NATIVE_AVAILABLE = True
+    return True
 
-    # Method 2: From sibling native/ directory
-    try:
-        native_paths = [
-            Path(__file__).parent.parent / "native",  # src/core -> src/native
-            Path(__file__).parent.parent.parent / "src" / "native",  # if running from project root
-            Path("src/native"),  # relative to CWD
-            Path("C:/dler/src/native"),  # Absolute fallback
-        ]
-        for native_path in native_paths:
-            if native_path.exists() and str(native_path) not in sys.path:
-                sys.path.insert(0, str(native_path))
-                try:
-                    import yenc_turbo as native_mod
-                    _native = native_mod
-                    NATIVE_AVAILABLE = True
-                    print(f"[TURBO] Native C++ yEnc decoder loaded from {native_path}!")
-                    return True
-                except ImportError:
-                    continue
-    except Exception:
-        pass
-
-    return False
 
 _try_load_native()
+
+if not NATIVE_AVAILABLE:
+    try:
+        import numpy as np
+        HAS_NUMPY = True
+    except ImportError:
+        pass
 
 # Try to import numba, fall back to pure numpy if not available
 NUMBA_AVAILABLE = False
@@ -130,12 +115,15 @@ class YEncResult:
     end: int
     crc32: int
     valid: bool
+    # True only when the trailer carried a CRC and it was compared. An article
+    # with no CRC is still `valid` (usable), but nothing vouched for its bytes.
+    crc_checked: bool = False
 
 
 if NUMBA_AVAILABLE:
     @jit(nopython=True, fastmath=True, cache=True)
-    def _decode_yenc_numba(src: np.ndarray, decode_table: np.ndarray,
-                           escape_table: np.ndarray) -> Tuple[np.ndarray, int]:
+    def _decode_yenc_numba(src: "np.ndarray", decode_table: "np.ndarray",
+                           escape_table: "np.ndarray") -> "Tuple[np.ndarray, int]":
         """
         Numba-accelerated yEnc decoding core.
 
@@ -165,7 +153,7 @@ if NUMBA_AVAILABLE:
         return out, out_idx
 
     @jit(nopython=True, fastmath=True, cache=True)
-    def _crc32_numba(data: np.ndarray, length: int, table: np.ndarray) -> np.uint32:
+    def _crc32_numba(data: "np.ndarray", length: int, table: "np.ndarray") -> "np.uint32":
         """
         Numba-accelerated CRC32 calculation.
         """
@@ -177,8 +165,8 @@ if NUMBA_AVAILABLE:
         return crc ^ np.uint32(0xFFFFFFFF)
 
     @jit(nopython=True, parallel=True, fastmath=True, cache=True)
-    def _decode_batch_numba(segments: list, decode_table: np.ndarray,
-                            escape_table: np.ndarray) -> list:
+    def _decode_batch_numba(segments: list, decode_table: "np.ndarray",
+                            escape_table: "np.ndarray") -> list:
         """
         Decode multiple segments in parallel using Numba.
         """
@@ -193,21 +181,43 @@ if NUMBA_AVAILABLE:
         return results
 
 else:
-    # Fallback pure NumPy implementation
-    def _decode_yenc_numba(src: np.ndarray, decode_table: np.ndarray,
-                           escape_table: np.ndarray) -> Tuple[np.ndarray, int]:
-        """NumPy fallback for yEnc decoding."""
-        # Find escape positions
-        escape_mask = src == 61
+    # Fallback pure NumPy implementation (vectorized, spec-correct escapes)
+    def _decode_yenc_numba(src: "np.ndarray", decode_table: "np.ndarray",
+                           escape_table: "np.ndarray") -> "Tuple[np.ndarray, int]":
+        """NumPy fallback for yEnc decoding.
 
-        # Create output removing CR/LF
-        mask = (src != 13) & (src != 10) & (~escape_mask)
-
-        # This is a simplified version - full impl would handle escapes properly
-        out = decode_table[src[mask]]
+        CR/LF are dropped first (escape pairs never span a line break in valid
+        yEnc), then the byte following each '=' is decoded via the escape table
+        and the '=' markers themselves are removed.
+        """
+        data = src[(src != 13) & (src != 10)]
+        n = len(data)
+        if n == 0:
+            return data.copy(), 0
+        out = decode_table[data]
+        esc_idx = np.flatnonzero(data == 61)
+        if len(esc_idx) == 0:
+            return out, n
+        # True escape starters only: an '=' immediately following a starter is
+        # that starter's escaped byte, not a new escape (never occurs in valid
+        # yEnc, but stay correct on malformed input).
+        starters = []
+        prev_starter = -2
+        for i in esc_idx:
+            if i == prev_starter + 1:
+                continue
+            starters.append(i)
+            prev_starter = i
+        starters_arr = np.asarray(starters, dtype=np.int64)
+        targets = starters_arr + 1
+        targets = targets[targets < n]
+        out[targets] = escape_table[data[targets]]
+        keep = np.ones(n, dtype=np.bool_)
+        keep[starters_arr] = False
+        out = out[keep]
         return out, len(out)
 
-    def _crc32_numba(data: np.ndarray, length: int, table: np.ndarray) -> np.uint32:
+    def _crc32_numba(data: "np.ndarray", length: int, table: "np.ndarray") -> "np.uint32":
         """NumPy fallback for CRC32."""
         import zlib
         return zlib.crc32(data[:length].tobytes()) & 0xFFFFFFFF
@@ -246,8 +256,9 @@ class TurboYEncDecoder:
             YEncResult with decoded data and metadata, or None if invalid
         """
         try:
-            # Parse header
-            header_end = raw_data.find(b'\r\n', 0, 200)
+            # Parse header (obfuscated names can push the =ybegin line well
+            # past 200 bytes — cap generously, not tightly)
+            header_end = raw_data.find(b'\r\n', 0, 4096)
             if header_end == -1:
                 return None
 
@@ -267,7 +278,7 @@ class TurboYEncDecoder:
             data_start = header_end + 2
 
             if b'=ypart' in raw_data[header_end:header_end + 100]:
-                part_header_end = raw_data.find(b'\r\n', header_end + 2, header_end + 150)
+                part_header_end = raw_data.find(b'\r\n', header_end + 2, header_end + 1024)
                 if part_header_end != -1:
                     part_header = raw_data[header_end + 2:part_header_end].decode('latin-1')
                     begin = int(self._extract_param(part_header, 'begin') or 1)
@@ -285,15 +296,23 @@ class TurboYEncDecoder:
                     data_end = trailer_start
 
                 trailer = raw_data[trailer_start:].decode('latin-1', errors='ignore')
-                crc_str = self._extract_param(trailer, 'crc32') or self._extract_param(trailer, 'pcrc32')
+                # pcrc32 is THIS part's CRC — always prefer it over the
+                # whole-file crc32 (we only hash this article's bytes; on the
+                # final part of a multipart post both are present and using
+                # crc32 would flag a false mismatch).
+                crc_str = self._extract_param(trailer, 'pcrc32') or self._extract_param(trailer, 'crc32')
                 expected_crc = int(crc_str, 16) if crc_str else 0
 
-            # Extract encoded data
-            encoded_data = raw_data[data_start:data_end]
+            # Encoded payload as a VIEW (a bytes slice here would copy the whole
+            # ~740 KB article once more for nothing).
+            encoded_data = memoryview(raw_data)[data_start:data_end]
 
             # Use native C++ module if available (FASTEST - releases GIL)
             if NATIVE_AVAILABLE:
-                decoded_bytes, actual_crc = _native.decode_with_crc(encoded_data)
+                decoded_bytes = _native.decode(encoded_data)
+                # zlib's CRC32 (hardware carry-less multiply, ~10 GB/s, GIL
+                # released) is ~3.5x faster than the module's slice-by-16.
+                actual_crc = zlib.crc32(decoded_bytes)
             elif HAS_NUMPY:
                 # Fallback to Numba/NumPy
                 src_array = np.frombuffer(encoded_data, dtype=np.uint8)
@@ -317,7 +336,8 @@ class TurboYEncDecoder:
                 begin=begin,
                 end=end,
                 crc32=actual_crc,
-                valid=valid
+                valid=valid,
+                crc_checked=(expected_crc != 0),
             )
 
         except Exception as e:
@@ -345,23 +365,26 @@ class TurboYEncDecoder:
 
     @staticmethod
     def _extract_param(header: str, param: str) -> Optional[str]:
-        """Extract parameter value from yEnc header."""
-        # Handle name= specially (can contain spaces)
-        if param == 'name':
-            idx = header.find('name=')
-            if idx != -1:
-                return header[idx + 5:].strip()
+        """Extract parameter value from yEnc header.
 
-        # Regular parameters
-        idx = header.find(f'{param}=')
+        Matches only at a token boundary so 'crc32=' never matches inside
+        'pcrc32=' (and 'name=' never inside 'filename=').
+        """
+        search = f'{param}='
+        idx = header.find(search)
+        while idx > 0 and header[idx - 1] not in ' \t':
+            idx = header.find(search, idx + 1)
         if idx == -1:
             return None
 
-        start = idx + len(param) + 1
+        start = idx + len(search)
+        # name= can contain spaces and is defined to be the last parameter
+        if param == 'name':
+            return header[start:].strip()
+
         end = header.find(' ', start)
         if end == -1:
             end = len(header)
-
         return header[start:end].strip()
 
 

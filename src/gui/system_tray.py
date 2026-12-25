@@ -27,9 +27,13 @@ try:
     import pystray
     from PIL import Image
     HAS_PYSTRAY = True
-except ImportError:
+    _PYSTRAY_IMPORT_ERROR = None
+except ImportError as e:
+    # Capture the real cause — a bare "not available" once hid a simply-missing
+    # dependency (pystray) for an entire release. Surface WHICH import failed.
     HAS_PYSTRAY = False
     pystray = None
+    _PYSTRAY_IMPORT_ERROR = e
 
 if TYPE_CHECKING:
     from pystray import Icon, MenuItem
@@ -100,7 +104,8 @@ class SystemTrayManager:
     def _load_icon(self) -> None:
         """Load tray icon image."""
         if not HAS_PYSTRAY:
-            logger.warning("pystray not available, system tray disabled")
+            logger.warning("pystray not available (%s), system tray disabled",
+                           _PYSTRAY_IMPORT_ERROR)
             return
 
         if self._icon_path and self._icon_path.exists():
@@ -149,14 +154,24 @@ class SystemTrayManager:
             if self._on_quit:
                 self._on_quit()
 
-        pause_text = "Resume" if self._is_paused else "Pause"
+        labels = getattr(self, "labels", None) or {}
+        pause_text = (labels.get("resume", "Resume") if self._is_paused
+                      else labels.get("pause", "Pause"))
 
         return pystray.Menu(
-            pystray.MenuItem("Show DLER", on_show_click, default=True),
+            pystray.MenuItem(labels.get("show", "Show DLER"), on_show_click, default=True),
             pystray.MenuItem(pause_text, on_pause_click),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Quit", on_quit_click),
+            pystray.MenuItem(labels.get("quit", "Quit"), on_quit_click),
         )
+
+    def set_labels(self, show: str, pause: str, resume: str, quit: str) -> None:
+        """Texts of the menu (the interface language); applied at once."""
+        self.labels = {"show": show, "pause": pause, "resume": resume, "quit": quit}
+        try:
+            self._update_menu()
+        except Exception:
+            pass
 
     def _update_menu(self) -> None:
         """Update tray menu (e.g., after pause state change)."""
@@ -171,7 +186,8 @@ class SystemTrayManager:
             True if started successfully, False otherwise
         """
         if not HAS_PYSTRAY:
-            logger.warning("Cannot start tray: pystray not available")
+            logger.warning("Cannot start tray: pystray not available (%s)",
+                           _PYSTRAY_IMPORT_ERROR)
             return False
 
         if self._running:

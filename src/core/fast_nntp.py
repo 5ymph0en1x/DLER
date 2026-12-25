@@ -37,20 +37,13 @@ logger = logging.getLogger(__name__)
 
 # Optional native, GIL-released dot-unstuffing for the per-body copy. Falls back
 # to pure Python if the compiled module isn't importable.
-_native_unstuff = None
-try:
-    import yenc_turbo as _yenc_native  # type: ignore
-    _native_unstuff = getattr(_yenc_native, "unstuff_body", None)
-except Exception:
-    try:
-        import os as _os, sys as _sys
-        _nd = _os.path.join(_os.path.dirname(_os.path.dirname(__file__)), "native")
-        if _nd not in _sys.path:
-            _sys.path.insert(0, _nd)
-        import yenc_turbo as _yenc_native  # type: ignore
-        _native_unstuff = getattr(_yenc_native, "unstuff_body", None)
-    except Exception:
-        _native_unstuff = None
+from .turbo_yenc import _native as _yenc_native
+
+_native_unstuff = getattr(_yenc_native, "unstuff_body", None)
+
+_native_find_terminator = getattr(_yenc_native, "find_terminator", None)
+
+_TERMINATOR = b'\r\n.\r\n'
 
 # =============================================================================
 # NNTP RESPONSE CLASSIFICATION
@@ -132,6 +125,7 @@ class RetryableOperation:
         self.config = config or RetryConfig()
         self.operation_name = operation_name
         self.attempt = 0
+        self.cancel = None
         self.last_exception: Optional[Exception] = None
 
     def should_retry(self, exception: Exception) -> bool:
@@ -144,7 +138,10 @@ class RetryableOperation:
         """Wait with backoff before retry. Returns actual delay used."""
         delay = calculate_backoff_delay(self.attempt, self.config)
         if delay > 0:
-            time.sleep(delay)
+            if self.cancel is None:
+                time.sleep(delay)
+            elif self.cancel.wait(delay):
+                raise InterruptedError("connection cancelled")
         self.attempt += 1
         return delay
 
@@ -277,6 +274,7 @@ class ConnectionStats:
     last_success_time: float = 0.0
     avg_response_time_ms: float = 0.0
     _response_times: Deque[float] = field(default_factory=lambda: deque(maxlen=20))
+    _response_sum: float = 0.0
 
     @property
     def health(self) -> ConnectionHealth:
@@ -298,13 +296,18 @@ class ConnectionStats:
         return self.total_successes / total
 
     def record_success(self, response_time_ms: float) -> None:
-        """Record a successful operation."""
+        """Record a successful operation. Called once per article by the
+        connection's own thread: O(1), no allocation (statistics.mean over the
+        window cost ~20 us here, per article, on every connection)."""
         self.consecutive_failures = 0
         self.total_successes += 1
         self.last_success_time = time.time()
-        self._response_times.append(response_time_ms)
-        if self._response_times:
-            self.avg_response_time_ms = statistics.mean(self._response_times)
+        times = self._response_times
+        if len(times) == times.maxlen:
+            self._response_sum -= times[0]
+        times.append(response_time_ms)
+        self._response_sum += response_time_ms
+        self.avg_response_time_ms = self._response_sum / len(times)
 
     def record_failure(self) -> None:
         """Record a failed operation."""
@@ -353,14 +356,20 @@ class DynamicConnectionPool:
 
     def record_result(self, conn_id: int, success: bool,
                       response_time_ms: float = 0.0) -> None:
-        with self._lock:
-            stats = self._stats.get(conn_id)
-            if stats is None:
-                stats = self._stats[conn_id] = ConnectionStats(conn_id=conn_id)
-            if success:
-                stats.record_success(response_time_ms)
-            else:
-                stats.record_failure()
+        # Hot path: once per article, from every download thread. A connection's
+        # stats are only ever written by its own thread, so nothing is locked
+        # here — with one pool-wide lock, 100 connections queued behind each
+        # other on it.
+        stats = self._stats.get(conn_id)
+        if stats is None:
+            with self._lock:
+                stats = self._stats.get(conn_id)
+                if stats is None:
+                    stats = self._stats[conn_id] = ConnectionStats(conn_id=conn_id)
+        if success:
+            stats.record_success(response_time_ms)
+        else:
+            stats.record_failure()
 
     def total(self) -> int:
         with self._lock:
@@ -465,13 +474,45 @@ def create_high_performance_ssl_context() -> ssl.SSLContext:
 
 # Global SSL context (reused for all connections - enables session caching)
 _SSL_CONTEXT: Optional[ssl.SSLContext] = None
+_SSL_CONTEXT_LOCK = Lock()
 
 def get_ssl_context() -> ssl.SSLContext:
-    """Get or create the global SSL context."""
+    """Get or create the global SSL context.
+
+    Under a lock: every connection of a download opens at the same moment, and
+    without it each of the 100 threads found no context and built its own
+    (100 loads of the system certificate store: 1.4 s of start-up on the
+    bench). A session cached by one context is also refused by
+    another, so resumption then cost a second TCP connection instead of
+    saving a handshake."""
     global _SSL_CONTEXT
-    if _SSL_CONTEXT is None:
-        _SSL_CONTEXT = create_high_performance_ssl_context()
-    return _SSL_CONTEXT
+    ctx = _SSL_CONTEXT
+    if ctx is None:
+        with _SSL_CONTEXT_LOCK:
+            ctx = _SSL_CONTEXT
+            if ctx is None:
+                ctx = _SSL_CONTEXT = create_high_performance_ssl_context()
+    return ctx
+
+
+# TLS session cache: latest captured session per (host, port). TLS 1.3 tickets
+# are single-use, so a session is popped when offered; every successful
+# handshake stores a fresh one, keeping the cache warm across reconnects and
+# pool scale-ups (resumed handshakes skip the certificate exchange).
+_SSL_SESSION_CACHE: Dict[Tuple[str, int], "ssl.SSLSession"] = {}
+_SSL_SESSION_LOCK = Lock()
+
+
+def _pop_cached_ssl_session(host: str, port: int):
+    with _SSL_SESSION_LOCK:
+        return _SSL_SESSION_CACHE.pop((host, port), None)
+
+
+def _store_ssl_session(host: str, port: int, session) -> None:
+    if session is None:
+        return
+    with _SSL_SESSION_LOCK:
+        _SSL_SESSION_CACHE[(host, port)] = session
 
 
 @dataclass
@@ -515,6 +556,8 @@ class NNTPConnection:
         self._rtt_samples: Deque[float] = deque(maxlen=20)
 
         # Retry statistics
+        self.cancel_open = threading.Event()
+        self.first_body_at = 0.0
         self.total_retries = 0
         self.successful_retries = 0
 
@@ -554,7 +597,10 @@ class NNTPConnection:
         )
         last_exc: Optional[Exception] = None
         for family, socktype, _proto, _canonname, sockaddr in addrinfos:
+            if self.cancel_open.is_set():
+                raise InterruptedError("connection cancelled")
             sock = socket.socket(family, socktype, _proto)
+            self.socket = sock
             try:
                 self._apply_socket_options(sock)  # timeout + options BEFORE connect
                 sock.connect(sockaddr)
@@ -568,6 +614,8 @@ class NNTPConnection:
 
     def _connect_once(self) -> bool:
         """Single connection attempt (internal)."""
+        if self.cancel_open.is_set():
+            raise InterruptedError("connection cancelled")
         # Resolve and connect across IPv6/IPv4, measuring connect RTT
         connect_start = time.perf_counter()
         raw_socket = self._open_raw_socket()
@@ -578,7 +626,21 @@ class NNTPConnection:
         if self.config.use_ssl:
             # Use global optimized SSL context
             context = get_ssl_context()
-            self.socket = context.wrap_socket(raw_socket, server_hostname=self.config.host)
+            session = _pop_cached_ssl_session(self.config.host, self.config.port)
+            try:
+                self.socket = context.wrap_socket(
+                    raw_socket, server_hostname=self.config.host, session=session)
+            except (ssl.SSLError, ValueError):
+                if session is None:
+                    raise
+                # Stale/rejected cached session: retry once with a full handshake.
+                try:
+                    raw_socket.close()
+                except OSError:
+                    pass
+                raw_socket = self._open_raw_socket()
+                self.socket = context.wrap_socket(
+                    raw_socket, server_hostname=self.config.host)
         else:
             self.socket = raw_socket
 
@@ -600,6 +662,15 @@ class NNTPConnection:
                 resp = self._readline()
             if not resp.startswith(b'281'):
                 raise ConnectionError(f"Auth failed: {resp}")
+
+        if self.config.use_ssl:
+            # Capture the session (fresh TLS 1.3 tickets arrive with the first
+            # server records, read above) so the NEXT connection can resume.
+            try:
+                _store_ssl_session(self.config.host, self.config.port,
+                                   getattr(self.socket, "session", None))
+            except Exception:
+                pass
 
         self.connected = True
         return True
@@ -624,6 +695,7 @@ class NNTPConnection:
 
         # Retry with exponential backoff
         retry_op = RetryableOperation(self.retry_config, f"connect_{self.conn_id}")
+        retry_op.cancel = self.cancel_open
 
         try:
             retry_op.execute(self._connect_once)
@@ -636,6 +708,10 @@ class NNTPConnection:
             logger.error(f"Connection {self.conn_id} failed after {retry_op.attempt} attempts: {e}")
             self.close()
             return False
+
+    def cancel_connect(self):
+        self.cancel_open.set()
+        self.close()
 
     def _send(self, cmd: str) -> None:
         """Send command to server."""
@@ -655,7 +731,10 @@ class NNTPConnection:
             self._rend = 0
         elif self._rend == len(buf):
             avail = self._rend - self._rstart
-            buf[:avail] = buf[self._rstart:self._rend]   # compact to front
+            # Compact to front with ONE memmove (a bytearray slice on the right
+            # would first copy the tail into a temporary bytearray).
+            with memoryview(buf) as mv:
+                mv[:avail] = mv[self._rstart:self._rend]
             self._rstart = 0
             self._rend = avail
             if self._rend == len(buf):
@@ -713,9 +792,13 @@ class NNTPConnection:
             return b''
 
         scanned = 0  # bytes from _rstart already confirmed terminator-free (minus margin)
+        find_terminator = _native_find_terminator
         while True:
             start = self._rstart
-            idx = self._rbuf.find(b'\r\n.\r\n', start + scanned, self._rend)
+            if find_terminator is not None:
+                idx = find_terminator(self._rbuf, start + scanned, self._rend)
+            else:
+                idx = self._rbuf.find(_TERMINATOR, start + scanned, self._rend)
             if idx != -1:
                 body = self._extract_body(start, idx + 2)   # keep last data line's \r\n
                 self._rstart = idx + 5                       # consume through '.' terminator
@@ -823,6 +906,14 @@ class NNTPConnection:
         pending: Deque[str] = deque()
         fetched = 0
         fill_start: Optional[float] = None  # time the first request of a fill was sent
+        # Window slow-start: open at 2 requests and grow by one per response up
+        # to the target depth. Filling `depth` requests at once hands this
+        # connection a block of `depth` CONSECUTIVE articles, the last of which
+        # cannot arrive before the others have been downloaded through this one
+        # connection — the first file of a download then completes seconds
+        # late. Ramping spreads the first articles across all connections; the
+        # steady state (full depth) is unchanged.
+        window = 2
 
         def _stopping() -> bool:
             return bool(stop_flag and stop_flag())
@@ -830,24 +921,31 @@ class NNTPConnection:
         def _retiring() -> bool:
             return bool(retire_flag and retire_flag())
 
-        def _send_body(mid: str) -> None:
-            nonlocal fill_start
-            if not pending:
-                fill_start = time.perf_counter()
-            self._send(f"BODY <{mid}>\r\n")
-            pending.append(mid)
-
         def _fill_to_depth() -> None:
-            target = max(1, int(depth_provider()))
-            while len(pending) < target:
+            nonlocal fill_start
+            target = max(1, min(int(depth_provider()), window))
+            batch: List[str] = []
+            while len(pending) + len(batch) < target:
                 if _stopping():
-                    return
-                if pending and _retiring():
-                    return
+                    break
+                if (pending or batch) and _retiring():
+                    break
                 nxt = get_next_id()
                 if nxt is None:
-                    return
-                _send_body(nxt)
+                    break
+                batch.append(nxt)
+            if not batch:
+                return
+            if not pending:
+                fill_start = time.perf_counter()
+            # Register in-flight BEFORE the send: if sendall fails mid-batch,
+            # the outer handler requeues `pending`, so no id is ever lost.
+            pending.extend(batch)
+            # ONE coalesced send per fill pass — TCP_NODELAY is on, so a send
+            # per BODY command would emit one tiny packet per command.
+            if not self.first_body_at:
+                self.first_body_at = time.time()
+            self._send("".join(f"BODY <{mid}>\r\n" for mid in batch))
 
         try:
             _fill_to_depth()
@@ -916,6 +1014,7 @@ class NNTPConnection:
                     raise PipelineError(f"fatal response: {response[:40]!r}")
 
                 if not _stopping() and not _retiring():
+                    window += 1                      # slow-start (capped by the depth)
                     _fill_to_depth()
                 # if retiring: stop sending; loop drains remaining `pending`.
 
