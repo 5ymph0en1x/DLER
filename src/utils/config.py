@@ -5,7 +5,7 @@ DLER Configuration System
 Persistent configuration with:
 - JSON storage
 - Environment variable overrides
-- Secure credential handling
+- Windows user-scoped DPAPI for credentials
 - Validation
 """
 
@@ -17,6 +17,11 @@ from dataclasses import dataclass, field, asdict, fields
 from pathlib import Path
 from typing import Optional
 import logging
+import tempfile
+import threading
+
+from .credentials import CredentialError, protect, unprotect
+from src.core.ingest_api import valid_token
 
 from src import __version__
 
@@ -40,8 +45,8 @@ class ServerConfig:
     """NNTP server configuration."""
     host: str = ""
     port: int = 563
-    username: str = ""
-    password: str = ""
+    username: str = field(default="", repr=False)
+    password: str = field(default="", repr=False)
     use_ssl: bool = True
     connections: int = 20
     timeout: int = 30
@@ -50,7 +55,7 @@ class ServerConfig:
 @dataclass
 class DownloadConfig:
     """Download settings."""
-    output_dir: str = field(
+    work_dir: str = field(
         default_factory=lambda: str(Path.home() / "Downloads" / "dler")
     )
     temp_dir: str = field(
@@ -62,6 +67,15 @@ class DownloadConfig:
     auto_extract: bool = True
     auto_repair: bool = True
     delete_after_extract: bool = False
+
+    # Only work_dir is serialized. Older Python callers may still use output_dir.
+    @property
+    def output_dir(self) -> str:
+        return self.work_dir
+
+    @output_dir.setter
+    def output_dir(self, value: str) -> None:
+        self.work_dir = value
 
 
 @dataclass
@@ -179,7 +193,7 @@ class IngestApiConfig:
     enabled: bool = False
     host: str = "127.0.0.1"
     port: int = 8765
-    token: str = ""                  # bearer partagé ; vide = ouvert (local-only)
+    token: str = field(default="", repr=False)
 
 
 @dataclass
@@ -203,9 +217,12 @@ class Config:
     @classmethod
     def from_dict(cls, data: dict) -> Config:
         """Create from dictionary."""
+        download = dict(data.get("download") or {})
+        if "work_dir" not in download and "output_dir" in download:
+            download["work_dir"] = download["output_dir"]
         return cls(
             server=ServerConfig(**_only_known(ServerConfig, data.get("server"))),
-            download=DownloadConfig(**_only_known(DownloadConfig, data.get("download"))),
+            download=DownloadConfig(**_only_known(DownloadConfig, download)),
             cache=CacheSettings(**_only_known(CacheSettings, data.get("cache"))),
             ui=UIConfig(**_only_known(UIConfig, data.get("ui"))),
             turbo=TurboConfig(**_only_known(TurboConfig, data.get("turbo"))),
@@ -264,91 +281,168 @@ class Config:
         if self.ingest_api.port < 1 or self.ingest_api.port > 65535:
             errors.append("Ingest API port must be between 1 and 65535")
 
+        if self.ingest_api.enabled and not valid_token(self.ingest_api.token):
+            errors.append("Ingest API token required")
+        if self.ingest_api.host != "127.0.0.1":
+            errors.append("Only local connections are supported")
+        from src.core.workspace import check_layout
+        try:
+            check_layout(self)
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            errors.append(f"Invalid working folder: {exc}")
         return errors
 
 
-def load_config() -> Config:
-    """
-    Load configuration from file.
-    Falls back to defaults if not found.
-    Supports environment variable overrides.
-    """
-    config = Config()
+_LOCK = threading.RLock()
+_SECRETS = (("server", "username"), ("server", "password"), ("ingest_api", "token"))
+_FORMAT = "dpapi-user-v1"
+_ENV = {
+    "DLER_HOST": ("server", "host", str),
+    "DLER_PORT": ("server", "port", int),
+    "DLER_USER": ("server", "username", str),
+    "DLER_PASS": ("server", "password", str),
+    "DLER_CONNECTIONS": ("server", "connections", int),
+    "DLER_OUTPUT": ("download", "work_dir", str),
+    "DLER_CACHE_SIZE": ("cache", "max_size_gb", float),
+}
 
-    # Load from file if exists
-    if CONFIG_FILE.exists():
-        try:
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                config = Config.from_dict(data)
-                logger.info(f"Loaded config from {CONFIG_FILE}")
-        except Exception as e:
-            logger.warning(f"Failed to load config: {e}")
-    else:
-        # A new installation follows the light/dark mode of Windows. A file
-        # written by an older build has no "theme" key: its dark_mode decides.
-        config.ui.theme = "auto"
 
-    # Environment variable overrides
-    env_overrides = {
-        "DLER_HOST": ("server", "host"),
-        "DLER_PORT": ("server", "port", int),
-        "DLER_USER": ("server", "username"),
-        "DLER_PASS": ("server", "password"),
-        "DLER_CONNECTIONS": ("server", "connections", int),
-        "DLER_OUTPUT": ("download", "output_dir"),
-        "DLER_CACHE_SIZE": ("cache", "max_size_gb", float),
-    }
+def _encode(config: Config) -> bytes:
+    data = config.to_dict()
+    # A running override must never become a permanent setting on autosave.
+    for (section, name), original in getattr(config, "_overrides", {}).items():
+        data[section][name] = original
+    for section, name in _SECRETS:
+        data[section][name] = protect(data[section][name])
+    data["credential_store"] = _FORMAT
+    return (json.dumps(data, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
-    for env_var, path in env_overrides.items():
-        value = os.environ.get(env_var)
+
+def _read_file(path: Path):
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Invalid configuration object")
+    for key in ("server", "download", "cache", "ui", "turbo", "postprocess",
+                "watchfolder", "post_script", "ingest_api"):
+        if key in data and not isinstance(data[key], dict):
+            raise ValueError("Invalid configuration section")
+    store = data.get("credential_store")
+    if store is not None and store != _FORMAT:
+        raise CredentialError("Unsupported credential format. Configuration left unchanged.")
+    migrate = "output_dir" in data.get("download", {})
+    for section, name in _SECRETS:
+        value = data.get(section, {}).get(name, "")
+        if not isinstance(value, str):
+            raise ValueError("Invalid credential type")
         if value:
-            section, key = path[0], path[1]
-            converter = path[2] if len(path) > 2 else str
+            if store == _FORMAT:
+                data[section][name] = unprotect(value)
+            else:
+                migrate = True
+    cfg = Config.from_dict(data)
+    if cfg.ingest_api.enabled and not valid_token(cfg.ingest_api.token):
+        cfg.ingest_api.enabled = False
+        logger.warning("Ingest API disabled. Set a non-empty access token to enable it.")
+        migrate = True
+    if cfg.ingest_api.host != "127.0.0.1":
+        cfg.ingest_api.host = "127.0.0.1"
+        migrate = True
+    return cfg, migrate
 
+
+def _atomic(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp",
+                                     delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except BaseException:
+            handle.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _backup() -> Path:
+    return CONFIG_FILE.with_name(CONFIG_FILE.name + ".bak")
+
+
+def _load_persistent() -> Config:
+    broken = False
+    for path in (CONFIG_FILE, _backup()):
+        try:
+            config, migrate = _read_file(path)
+        except FileNotFoundError:
+            continue
+        except (ValueError, TypeError):
+            logger.warning("Malformed configuration file %s", path.name)
+            broken = True
+            continue
+        # An inaccessible file or unavailable Windows key is never treated as a fresh profile.
+        if path != CONFIG_FILE or migrate:
+            protected = _encode(config)
+            _atomic(_backup(), protected)
+            _atomic(CONFIG_FILE, protected)
+            logger.info("Configuration %s", "recovered" if path != CONFIG_FILE else "migrated")
+        return config
+    if broken:
+        raise ValueError("Configuration and backup unavailable. Existing files were left untouched.")
+    config = Config()
+    config.ui.theme = "auto"
+    return config
+
+
+def load_config() -> Config:
+    with _LOCK:
+        config = _load_persistent()
+    config._overrides = {}
+    for env, (section, name, convert) in _ENV.items():
+        value = os.environ.get(env)
+        if value:
             try:
-                section_obj = getattr(config, section)
-                setattr(section_obj, key, converter(value))
-                logger.debug(f"Override from {env_var}: {section}.{key}")
-            except Exception as e:
-                logger.warning(f"Failed to apply {env_var}: {e}")
-
+                effective = convert(value)
+            except ValueError:
+                logger.warning("Invalid override for %s", env)
+                continue
+            obj = getattr(config, section)
+            config._overrides[section, name] = getattr(obj, name)
+            setattr(obj, name, effective)
     return config
 
 
 def save_config(config: Config) -> bool:
-    """
-    Save configuration to file.
-    Creates config directory if needed.
-    """
+    """Replace the current file only after protecting all secrets and backing up valid settings."""
     try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(config.to_dict(), f, indent=2)
-
-        logger.info(f"Saved config to {CONFIG_FILE}")
+        with _LOCK:
+            current = _encode(config)
+            previous = current
+            if CONFIG_FILE.exists():
+                try:
+                    valid, _ = _read_file(CONFIG_FILE)
+                    previous = _encode(valid)
+                except (ValueError, TypeError):
+                    # Never rotate invalid data into the backup.
+                    valid, _ = _read_file(_backup())
+                    previous = _encode(valid)
+            _atomic(_backup(), previous)
+            _atomic(CONFIG_FILE, current)
         return True
-
-    except Exception as e:
-        logger.error(f"Failed to save config: {e}")
+    except Exception as exc:
+        logger.error("Configuration not saved (%s)", type(exc).__name__)
         return False
 
 
 def get_default_config() -> Config:
-    """Get default configuration."""
     return Config()
 
 
 def ensure_directories(config: Config) -> None:
-    """Ensure all required directories exist."""
-    dirs = [
-        Path(config.download.output_dir),
-        Path(config.download.temp_dir),
-        Path(config.postprocess.extract_dir),
-        CONFIG_DIR / "cache",
-        CONFIG_DIR / "logs",
-    ]
-
-    for d in dirs:
-        d.mkdir(parents=True, exist_ok=True)
+    # Validate and initialize download paths only when starting a job.
+    for child in ("cache", "logs"):
+        (CONFIG_DIR / child).mkdir(parents=True, exist_ok=True)

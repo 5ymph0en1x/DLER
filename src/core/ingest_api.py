@@ -1,12 +1,15 @@
 """Serveur HTTP d'ingestion : reçoit un NZB et le remet au même point
 d'injection que le watch folder (callback `on_nzb`), via un thread daemon stdlib.
 
-Liaison locale sur 127.0.0.1 par défaut.
+Écoute réservée à 127.0.0.1. Un jeton est obligatoire pour les dépôts.
 """
 
 from __future__ import annotations
 
 import json
+import hmac
+import io
+from xml.etree import ElementTree as ET
 import logging
 import re
 import threading
@@ -26,9 +29,34 @@ _DEDUP_MAX = 4096                  # borne mémoire du cache de dédup
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
 
+def valid_token(token) -> bool:
+    return isinstance(token, str) and re.fullmatch(r"[!-~]{1,512}", token) is not None
+
+
+def _is_nzb(body: bytes) -> bool:
+    # Parse incrementally without keeping the article list. External DTDs are not loaded.
+    if b"\0" in body or b"<!ENTITY" in body:
+        return False
+    try:
+        root = None
+        for event, elem in ET.iterparse(io.BytesIO(body), events=("start", "end")):
+            if root is None:
+                root = elem
+                if root.tag.rsplit("}", 1)[-1] != "nzb":
+                    return False
+            if event == "end":
+                elem.clear()
+                root.clear()
+        return root is not None
+    except (ET.ParseError, ValueError, LookupError):
+        return False
+
+
 def _safe_filename(name: str) -> str:
     cleaned = _SAFE_NAME.sub("_", name).strip("._")
     cleaned = cleaned or "release"
+    if re.fullmatch(r"(?i)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", cleaned.split(".")[0]):
+        cleaned = "_" + cleaned
     return cleaned[:120]
 
 
@@ -41,6 +69,7 @@ class _IngestContext:
         self.spool_dir = spool_dir
         self.version = version
         self._lock = threading.Lock()
+        self.spool_lock = threading.Lock()
         self._seen: dict[str, str] = {}   # dedup_key -> job_id
         self._order: list[str] = []       # FIFO des clés pour borner le cache
         self.accepted = 0
@@ -81,12 +110,13 @@ def _spool_nzb(spool_dir: Path, release_name: str, body: bytes) -> Path:
         base = base + ".nzb"
     dest = spool_dir / base
     counter = 1
-    while dest.exists():
+    while dest.exists() or dest.with_name(dest.name + ".part").exists():
         dest = spool_dir / f"{Path(base).stem}_{counter}.nzb"
         counter += 1
     tmp = dest.with_name(dest.name + ".part")
-    tmp.write_bytes(body)
-    tmp.replace(dest)
+    with tmp.open("xb") as stream:
+        stream.write(body)
+    tmp.rename(dest)
     return dest
 
 
@@ -104,26 +134,53 @@ def _make_handler(ctx: _IngestContext) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        timeout = 10
+
+        def _local(self) -> bool:
+            port = self.server.server_port
+            hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            if port == 80:
+                hosts.update({"127.0.0.1", "localhost"})
+            supplied = self.headers.get_all("Host", [])
+            origins = self.headers.get_all("Origin", [])
+            if (len(supplied) != 1 or supplied[0].lower() not in hosts
+                    or (origins and origins != ["http://" + supplied[0].lower()])):
+                self._send_json(403, {"error": "local requests only"})
+                return False
+            return True
+
         def _authorized(self) -> bool:
-            if not ctx.token:
-                return True
-            return self.headers.get("Authorization", "") == f"Bearer {ctx.token}"
+            values = self.headers.get_all("Authorization", [])
+            return (len(values) == 1 and values[0].isascii()
+                    and hmac.compare_digest(values[0], f"Bearer {ctx.token}"))
 
         def do_GET(self) -> None:
+            if not self._local():
+                return
             if self.path.split("?", 1)[0] != "/health":
                 self._send_json(404, {"error": "not found"})
                 return
             self._send_json(200, {
                 "status": "ok", "version": ctx.version,
-                "accepted": ctx.accepted, "duplicates": ctx.duplicates,
             })
 
         def do_POST(self) -> None:
+            if not self._local():
+                return
             if self.path.split("?", 1)[0] != "/enqueue":
                 self._send_json(404, {"error": "not found"})
                 return
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
+                return
+            if ("Transfer-Encoding" in self.headers
+                    or len(self.headers.get_all("Content-Length", [])) != 1):
+                self._send_json(400, {"error": "invalid request framing"})
+                return
+            if "Content-Type" in self.headers and self.headers.get_content_type() not in {
+                    "application/x-nzb", "application/nzb", "application/xml",
+                    "text/xml", "application/octet-stream"}:
+                self._send_json(415, {"error": "expected an NZB file"})
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -133,7 +190,14 @@ def _make_handler(ctx: _IngestContext) -> type[BaseHTTPRequestHandler]:
             if length <= 0 or length > _MAX_NZB_BYTES:
                 self._send_json(400, {"error": "empty or oversized body"})
                 return
-            body = self.rfile.read(length)
+            try:
+                body = self.rfile.read(length)
+            except TimeoutError:
+                self._send_json(408, {"error": "request timed out"})
+                return
+            if len(body) != length or not _is_nzb(body):
+                self._send_json(400, {"error": "incomplete or invalid NZB"})
+                return
 
             dedup_key = self.headers.get("X-Dedup-Key", "") or uuid.uuid4().hex
             release_name = self.headers.get("X-Release-Name", "") or dedup_key
@@ -145,7 +209,8 @@ def _make_handler(ctx: _IngestContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             try:
-                spool_path = _spool_nzb(ctx.spool_dir, release_name, body)
+                with ctx.spool_lock:
+                    spool_path = _spool_nzb(ctx.spool_dir, release_name, body)
             except OSError as exc:
                 ctx.release_reservation(dedup_key)
                 logger.warning("[INGEST] spool failed: %s", exc)
@@ -155,7 +220,10 @@ def _make_handler(ctx: _IngestContext) -> type[BaseHTTPRequestHandler]:
             try:
                 ctx.on_nzb(spool_path)
             except Exception as exc:  # le callback marshale vers Tk ; ne pas casser le handler
-                logger.warning("[INGEST] on_nzb callback error: %s", exc)
+                ctx.release_reservation(dedup_key)
+                logger.warning("[INGEST] queue callback failed")
+                self._send_json(503, {"error": "queue unavailable"})
+                return
             self._send_json(200, {"job_id": job_id, "status": "queued"})
 
     return _Handler
@@ -174,6 +242,10 @@ class IngestApiServer:
         spool_dir: Path,
         version: str = __version__,
     ) -> None:
+        if host != "127.0.0.1":
+            raise ValueError("Ingestion is restricted to 127.0.0.1")
+        if not valid_token(token):
+            raise ValueError("An access token is required")
         ctx = _IngestContext(
             token=token, on_nzb=on_nzb, spool_dir=Path(spool_dir), version=version
         )
@@ -195,7 +267,8 @@ class IngestApiServer:
 
     def stop(self) -> None:
         try:
-            self._httpd.shutdown()
+            if self._thread and self._thread.is_alive():
+                self._httpd.shutdown()
         except Exception:
             pass
         self._httpd.server_close()

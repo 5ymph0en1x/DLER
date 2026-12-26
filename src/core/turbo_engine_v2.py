@@ -161,7 +161,6 @@ NNTPConnection = _fast_nntp_mod.NNTPConnection
 ServerConfig = _fast_nntp_mod.ServerConfig
 TurboYEncDecoder = _turbo_yenc_mod.TurboYEncDecoder
 NATIVE_AVAILABLE = _turbo_yenc_mod.NATIVE_AVAILABLE
-NUMBA_AVAILABLE = _turbo_yenc_mod.NUMBA_AVAILABLE
 
 # v1.3.0: Import retry and adaptive pipeline classes
 RetryConfig = _fast_nntp_mod.RetryConfig

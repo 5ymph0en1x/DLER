@@ -1,6 +1,6 @@
 [project]
 name = "dler"
-version = "3.0.0"
+version = "3.0.1"
 description = "Windows NZB downloader with a Tk interface and a free-threaded NNTP engine"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"

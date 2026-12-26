@@ -20,6 +20,8 @@ def run_post_script(command: str, context: dict, timeout_s: int = 300) -> Tuple[
         return False, "no command configured"
 
     env = os.environ.copy()
+    for key in ("DLER_USER", "DLER_PASS"):
+        env.pop(key, None)
     env["DLER_RELEASE"] = str(context.get("release", ""))
     env["DLER_NZB"] = str(context.get("nzb", ""))
     env["DLER_OUTPUT_DIR"] = str(context.get("output_dir", ""))

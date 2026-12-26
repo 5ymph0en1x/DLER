@@ -2,7 +2,7 @@
     <img src="assets/matrix-banner.svg" alt="DLER Matrix Banner" width="100%">
 </div>
 
-# DLER v3.0.0
+# DLER v3.0.1
 
 DLER is a Windows desktop app that downloads Usenet files from NZBs. Drop an NZB into the window to start. DLER checks the incoming articles, repairs damaged files when recovery data is available, and extracts archives to your destination.
 
@@ -21,10 +21,17 @@ DLER is a Windows desktop app that downloads Usenet files from NZBs. Drop an NZB
 3. Choose a **dedicated working folder** and a separate destination for completed files. A fast SSD is useful for the working folder.
 4. Drag one or more `.nzb` files into the window or choose **Add an NZB**. DLER processes the queue in order.
 
-> [!IMPORTANT]
-> DLER clears leftover files in its working folder at startup and before a download. Keep your NZBs, completed files and personal documents elsewhere.
+## Upgrading from an earlier version
 
-Settings are stored in `%USERPROFILE%\.dler\config.json` and logs in `%USERPROFILE%\.dler\logs`. Keep your configuration private. It can contain your server password and API token.
+Close older copies of DLER before starting v3.0.1. Older versions can still empty the working folder. The first launch migrates `download.output_dir` to `download.work_dir` without moving or deleting existing downloads. Use an absolute path on a drive that supports Windows file locking and stable directory identifiers. Avoid junctions and symbolic links in that path.
+
+- **With post-processing on**, completed files go to the configured destination. If you keep the original archives, look for them under `Completed` in the working folder.
+- **With post-processing off**, each finished NZB gets its own folder under `<work_dir>\Completed`. A repeated name gets a suffix so the previous files stay intact.
+- **Temporary files** live in `<work_dir>\.dler-workspace`. DLER creates this folder and its `.dler-work` marker. It refuses to adopt an existing unmarked folder. If that happens, choose another working folder. There is no startup purge. After an interruption, check the per-job `data` folders for unfinished files. DLER can reclaim marked failed downloads under `_echecs` when space runs low.
+
+DLER stores settings in `%USERPROFILE%\.dler\config.json`, keeps the previous valid settings in `config.json.bak` and writes logs under `%USERPROFILE%\.dler\logs`. If the main JSON file is damaged, DLER tries the backup. If neither copy can be read, keep both files for recovery.
+
+Windows DPAPI protects the NNTP username, password and local API token in both files. Use the same Windows account when upgrading. Enter credentials through Settings. Keep the files private, as other settings and paths remain readable. Environment overrides such as `DLER_PASS` and `DLER_OUTPUT` apply to the current process only.
 
 ## Reading the progress display
 
@@ -33,6 +40,19 @@ Settings are stored in `%USERPROFILE%\.dler\config.json` and logs in `%USERPROFI
 For eligible RAR and split 7z sets, DLER starts extracting while later volumes are still downloading. Other releases can move to the destination as files become ready. If a required volume is damaged, DLER stops early extraction, keeps the input files for repair and retries extraction after a successful repair. Check the history and log for details if recovery is impossible.
 
 ## What's new
+
+### v3.0.1
+
+| Change | Effect |
+| --- | --- |
+| Working folder | Each job uses a private, marked directory. Cleanup checks ownership and holds an exclusive lock. |
+| Raw downloads | Disabling post-processing keeps completed downloads across jobs and restarts. |
+| Single instance | A second launch asks the existing window for the same Windows profile to come forward. |
+| Settings recovery | Saves use an atomic replacement and a separate backup. |
+| Credentials | Windows protects the server credentials and API token during migration and subsequent saves. |
+| Local API | Submitting an NZB requires a token. DLER checks the host, origin and request body and limits socket wait time. |
+| yEnc decoding | The AVX2 decoder remains the default. NumPy provides the fallback without a JIT dependency. |
+| Windows build | Every build recompiles the decoder. Packaging stops if the native sources or binary have changed since compilation. |
 
 ### v3.0.0
 
@@ -91,8 +111,15 @@ Look for `[MP] effective budgets` in `%USERPROFILE%\.dler\logs\dler.log` to chec
 ## Automation
 
 - **Watch folder** — DLER waits for incoming NZBs to stabilize, queues them and moves the NZBs into `_processed`. Use a folder separate from the working directory.
-- **Local HTTP API** — Disabled by default. Enable `ingest_api` for `127.0.0.1:8765`. `GET /health` checks availability. `POST /enqueue` accepts the raw NZB body up to 64 MiB with optional `X-Release-Name` and `X-Dedup-Key` headers. Configure a token and send `Authorization: Bearer <token>` when submitting files.
+- **Local HTTP API** — Disabled by default. In Settings, choose a long random token of 1–512 printable ASCII characters without spaces, then enable the API. DLER disables older configurations that enabled the API without a valid token.
 - **Post-download command** — A trusted local command can read the `DLER_*` environment variables documented in [post_script.py](src/core/post_script.py). For Telegram, see [Optional notifications](#optional-notifications).
+
+### Submitting NZBs locally
+
+The API listens only on `127.0.0.1`, by default on port `8765`. Use `127.0.0.1` or `localhost` with the configured port in the `Host` header. If present, `Origin` must match the local HTTP address. The socket timeout is 10 seconds.
+
+- `GET /health` returns status and version without credentials.
+- `POST /enqueue` requires `Authorization: Bearer <token>` and a raw NZB XML body of up to 64 MiB. Send `Content-Type: application/x-nzb` and a known `Content-Length`. The optional `X-Release-Name` and `X-Dedup-Key` headers set the display name and prevent duplicate submissions.
 
 ### Optional notifications
 
@@ -107,7 +134,7 @@ $env:DLER_TG_DRYRUN = '1'
 
 ## Build and run
 
-The Windows x64 build uses **free-threaded CPython 3.14t** and a single AVX2 decoder. From the repository root, run `.\build.bat` to create `dist\DLER.exe`. See [BUILD.md](BUILD.md) for the prerequisites, how to run from source and how to rebuild the decoder.
+The Windows x64 build uses **free-threaded CPython 3.14t** and a single AVX2 decoder. Install the Visual Studio x64 C++ build tools and Windows SDK. From the repository root, run `.\build.bat` to create `dist\DLER.exe`. See [BUILD.md](BUILD.md) for the prerequisites, how to run from source and how to rebuild the decoder.
 
 ## License and credits
 

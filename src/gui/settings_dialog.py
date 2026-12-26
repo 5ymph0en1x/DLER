@@ -426,7 +426,7 @@ class SettingsDialog:
         from pathlib import Path
         c, d = (self._config.download if self._config else None), self._dialog
         row = self._section(parent, 0, "set.dl.section")
-        self._dir_var = tk.StringVar(master=d, value=c.output_dir if c else str(Path.home() / "Downloads"))
+        self._dir_var = tk.StringVar(master=d, value=c.work_dir if c else str(Path.home() / "Downloads" / "dler"))
         row = self._folder(parent, row, "set.dl.folder", self._dir_var)
         row = self._hint(parent, row, "set.dl.folder_hint")
         row = self._section(parent, row, "set.dl.retry_section")
@@ -522,7 +522,7 @@ class SettingsDialog:
         self._ia_port_var = tk.IntVar(master=d, value=ia.port if ia else 8765)
         row = self._spin(parent, row, "set.auto.api_port", self._ia_port_var, 1, 65535)
         self._ia_token_var = tk.StringVar(master=d, value=ia.token if ia else "")
-        self._entry(parent, row, "set.auto.api_token", self._ia_token_var)
+        self._entry(parent, row, "set.auto.api_token", self._ia_token_var, show="*")
 
     _create_automation_tab = _create_auto_tab
 
@@ -585,6 +585,7 @@ class SettingsDialog:
         cfg.post_script.enabled = self._ps_enabled_var.get()
         cfg.post_script.command = self._ps_command_var.get()
         cfg.post_script.timeout_s = self._num(self._ps_timeout_var, cfg.post_script.timeout_s, 1, 86400)
+        cfg.ingest_api.host = "127.0.0.1"
         cfg.ingest_api.enabled = self._ia_enabled_var.get()
         cfg.ingest_api.port = self._num(self._ia_port_var, cfg.ingest_api.port, 1, 65535)
         cfg.ingest_api.token = self._ia_token_var.get()
@@ -605,7 +606,7 @@ class SettingsDialog:
         cfg.server.connections = num(self._conn_var, cfg.server.connections, 1, 500)
         cfg.server.timeout = num(self._timeout_var, cfg.server.timeout, 5, 3600)
 
-        cfg.download.output_dir = self._dir_var.get()
+        cfg.download.work_dir = self._dir_var.get().strip()
         cfg.download.max_retries = num(self._retries_var, cfg.download.max_retries, 0, 100)
 
         cfg.turbo.decoder_threads = num(self._decoder_var, cfg.turbo.decoder_threads, 0, 256)
@@ -664,6 +665,16 @@ class SettingsDialog:
         self._autosave_job = None
         self._dirty = False
         from ..utils.config import save_config
+        from ..core.ingest_api import valid_token
+        from ..core.workspace import work_path
+        if self._ia_enabled_var.get() and not valid_token(self._ia_token_var.get()):
+            self._set_autosave_status(self.t("set.token_required"), self._t["red"])
+            return
+        try:
+            work_path(self._dir_var.get().strip())
+        except (ValueError, OSError, RuntimeError):
+            self._set_autosave_status(self.t("set.work_invalid"), self._t["red"])
+            return
         try:
             self._flush_to_config()
             ok = save_config(self._config)

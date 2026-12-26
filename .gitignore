@@ -29,6 +29,7 @@ dist_*/
 
 # Local settings, download data and logs
 .dler/
+.dler-workspace/
 .env
 .env.*
 config.json

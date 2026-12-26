@@ -59,11 +59,19 @@ def main() -> int:
                 or not sysconfig.get_config_var("Py_GIL_DISABLED")
                 or sys._is_gil_enabled()):
             raise SystemExit("DLER requires free-threaded CPython 3.14t for Windows x64. See BUILD.md.")
+    from src.utils.instance import Instance
+    with Instance() as instance:
+        if not instance.primary:
+            return 0
+        return _run(instance, __version__)
+
+
+def _run(instance, version: str) -> int:
     setup_logging()
 
     import logging
     logger = logging.getLogger(__name__)
-    logger.info("DLER v%s starting...", __version__)
+    logger.info("DLER v%s starting...", version)
 
     # Check for --minimized command line argument
     start_minimized = '--minimized' in sys.argv
@@ -86,6 +94,7 @@ def main() -> int:
         # Import and run TKinter app
         from src.gui.tkinter_app import DLERApp
         app = DLERApp(start_minimized=start_minimized)
+        instance.check(app)
         app.run()
 
         return 0

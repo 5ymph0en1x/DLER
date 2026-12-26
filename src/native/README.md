@@ -2,9 +2,13 @@
 
 The source launcher and the Windows executable use `yenc_turbo.cp314t-win_amd64.pyd` from this directory. The decoder uses AVX2 and targets free-threaded CPython 3.14t.
 
-## Rebuild after a C++ change
+## Build the executable
 
-Prepare the [build environment](../../BUILD.md) first. Close DLER, open a Visual Studio x64 Developer PowerShell in the repository root and run
+Close DLER and run `.\build.bat` from the repository root. This always rebuilds the decoder from `yenc_turbo.cpp` with the x64 MSVC toolchain and checks it before packaging. The [build guide](../../BUILD.md) lists the prerequisites and explains the local freshness check.
+
+## Rebuild only the decoder
+
+For a source run, open a Visual Studio x64 Developer PowerShell in the repository root with the [build environment](../../BUILD.md) already installed.
 
 ```powershell
 Push-Location src\native
@@ -16,5 +20,4 @@ try {
 } finally {
     Pop-Location
 }
-.\build.bat
 ```

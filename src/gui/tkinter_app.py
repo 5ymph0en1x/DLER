@@ -234,7 +234,7 @@ class DLERApp:
 
         self._setup_ui()
         self._load_config()
-        self._purge_download_temp("startup")
+        self._work_job = None  # No automatic sweep of the configured directory.
         self._start_watch_folder()
         self._start_ingest_api()
         self._setup_system_tray()
@@ -373,7 +373,7 @@ class DLERApp:
                                  tr.t("ui.ready.server_ok", n=tr.count(cfg.server.connections))))
         else:
             rows.append(ReadyRow("ui.ready.server", False, tr.t("ui.ready.server_missing")))
-        for key, path in (("ui.ready.scratch", cfg.download.output_dir),
+        for key, path in (("ui.ready.scratch", cfg.download.work_dir),
                           ("ui.ready.dest", cfg.postprocess.extract_dir)):
             free = self._free_space(path) if path and Path(path).is_dir() else -1
             if free >= 0:
@@ -457,7 +457,7 @@ class DLERApp:
         now = _t.monotonic()
         if cfg is not None and now - self._last_disk_check >= 5.0:
             self._last_disk_check = now
-            feed.disks(self._free_space(cfg.download.output_dir), self._free_space(cfg.postprocess.extract_dir))
+            feed.disks(self._free_space(cfg.download.work_dir), self._free_space(cfg.postprocess.extract_dir))
 
     def _finish_release(self, outcome: str, failure=None, files: int = 0, dest: str = "",
                         size: int = 0, message: str = "") -> None:
@@ -520,7 +520,14 @@ class DLERApp:
                 self._say("log.retry_missing", "warning", path=entry.nzb_path)
                 return
             if entry.kept_dir:
-                discard_kept(entry.kept_dir)
+                from ..core.workspace import WorkArea
+                try:
+                    with WorkArea(self._config.download.work_dir) as workspace:
+                        if not discard_kept(entry.kept_dir, workspace):
+                            self._say("log.kept_protected", "warning")
+                except (OSError, ValueError):
+                    self._say("log.kept_protected", "warning")
+                    return
             self._history.update(entry.id, seen=True, kept_dir="", kept_bytes=0)
             self._card_id = self._last_entry_id = ""
             if action == "retry":
@@ -721,66 +728,29 @@ class DLERApp:
         self._apply_ui_settings()
 
     def _purge_download_temp(self, reason: str = "") -> None:
-        """Remove leftover files from interrupted/crashed prior downloads so they
-        never pollute future extractions. DLER is sequential and successful
-        downloads self-clean, so between downloads the scratch should be empty —
-        anything here is stale. SAFE to call at startup and at download start
-        (before this download writes anything)."""
-        import shutil
-        from pathlib import Path
-        try:
-            temp = Path(self._config.download.output_dir).resolve()
-        except Exception:
-            return
-        if not temp.exists() or not temp.is_dir():
-            return
-        # HARD SAFETY GUARD — refuse to purge anything but a dedicated sub-scratch.
-        home = Path.home().resolve()
-        sensitive = {home, (home / "Downloads").resolve(), (home / "Documents").resolve(),
-                     (home / "Desktop").resolve(), Path(temp.anchor).resolve()}
-        if temp in sensitive or len(temp.parts) <= 2:
-            logger.warning("[CLEAN] refusing to purge non-scratch dir %s (configure a dedicated download temp)", temp)
-            return
-        # Everything goes except the files of a failed release kept aside.
+        """Retry only previously retired jobs under the active lock."""
         from ..core.failed_keep import purge_scratch
-        removed, freed = purge_scratch(temp)
-        if removed:
-            logger.info("[CLEAN] purged %d stale item(s) (~%d MB) from %s [%s]",
-                        removed, freed // 1_000_000, temp, reason or "auto")
+        job = getattr(self, "_work_job", None)
+        if job is not None:
+            removed, freed = purge_scratch(job.workspace)
+            if removed:
+                logger.info("[CLEAN] removed %d retired jobs (%d bytes)", removed, freed)
 
     def _keep_failed_release(self, release_name: str):
-        """A release failed: put its files aside instead of letting the next
-        download purge them. Not after a STOP (the user chose to drop it).
-
-        Every failure is kept until the user dismisses or retries it (its
-        card); the oldest are only dropped when a new download needs the room
-        (see _make_room_for)."""
+        from ..core.failed_keep import keep_failed_release
         if self._stop_requested:
             return None, 0
-        try:
-            from pathlib import Path
-            from ..core.failed_keep import keep_failed_release
-            temp = Path(self._config.download.output_dir).resolve()
-            home = Path.home().resolve()
-            sensitive = {home, (home / "Downloads").resolve(), (home / "Documents").resolve(),
-                         (home / "Desktop").resolve(), Path(temp.anchor).resolve()}
-            if temp in sensitive or len(temp.parts) <= 2:
-                return None, 0               # same guard as the purge: dedicated work folder only
-            kept, size = keep_failed_release(temp, release_name)
-            if kept is not None:
-                logger.info("[KEEP] failed release kept aside: %s (%d MB)", kept, size // 1_000_000)
-                self._say("log.kept", "warning", path=kept)
-            return kept, size
-        except Exception as e:
-            logger.debug(f"[KEEP] skipped: {e}")
-            return None, 0
+        kept, size = keep_failed_release(getattr(self, "_work_job", None), release_name)
+        if kept is not None:
+            self._say("log.kept", "warning", path=kept)
+        return kept, size
 
     def _make_room_for(self, needed_bytes: int) -> None:
         """Before a download: if the work disk lacks room for it, drop the
         oldest kept failures (and forget their folder in the history)."""
         try:
             from ..core.failed_keep import make_room
-            removed = make_room(self._config.download.output_dir, int(needed_bytes * 1.05))
+            removed = make_room(self._work_job.workspace, int(needed_bytes * 1.05))
             if not removed:
                 return
             gone = {str(Path(p)) for p in removed}
@@ -988,7 +958,16 @@ class DLERApp:
         import time as _t
         import shutil
 
+        from ..core.workspace import safe_tree, WorkError
+        job = getattr(self, "_work_job", None)
+        if (job is None or scratch_dir != job.data or not job.owns_data()
+                or not safe_tree(scratch_dir)):
+            raise WorkError("Refusing to relocate an unowned working directory")
+        cfg = getattr(self, "_job_config", None) or self._config
+
         def _purge_scratch() -> None:
+            if not job.owns_data() or not safe_tree(scratch_dir):
+                raise WorkError("Working directory changed during relocation")
             for f in list(scratch_dir.iterdir()):
                 try:
                     f.unlink() if f.is_file() else shutil.rmtree(f, ignore_errors=True)
@@ -1014,15 +993,15 @@ class DLERApp:
         # --- relocate now ---------------------------------------------------------
         verified = bool(getattr(self, "_dl_clean", False))
         repaired = False
-        if not verified and self._config and self._config.postprocess.enabled:
+        if not verified and cfg and cfg.postprocess.enabled:
             try:
                 from ..core.post_processor import PostProcessor
                 pp = PostProcessor(
                     download_dir=scratch_dir, extract_dir=scratch_dir,
-                    par2_path=self._config.postprocess.par2_path or None,
-                    sevenzip_path=self._config.postprocess.sevenzip_path or None)
-                pp.par2_threads = getattr(self._config.postprocess, "par2_threads", 0)
-                pp.par2_memory_mb = getattr(self._config.postprocess, "par2_memory_mb", 0)
+                    par2_path=cfg.postprocess.par2_path or None,
+                    sevenzip_path=cfg.postprocess.sevenzip_path or None)
+                pp.par2_threads = getattr(cfg.postprocess, "par2_threads", 0)
+                pp.par2_memory_mb = getattr(cfg.postprocess, "par2_memory_mb", 0)
                 par2_files = pp.find_par2_files(scratch_dir)
                 if par2_files and pp.par2_path:
                     self._queue_info_var.set("PAR2 verify/repair...")
@@ -1150,7 +1129,7 @@ class DLERApp:
             self._payload_estimate = 0
             self._feed.begin(nzb_path.stem, 0, self._batch_pos, self._batch_pos + len(self._download_queue),
                              nzb_path=str(nzb_path),
-                             scratch_disk=disk_of(self._config.download.output_dir),
+                             scratch_disk=disk_of(self._config.download.work_dir),
                              dest_disk=disk_of(self._config.postprocess.extract_dir))
             self._feed.queue_caps(self._config.turbo.raw_queue_size, self._config.turbo.write_queue_size)
             self._dest_rate_hint = self._history.average_dest_rate(self._config.postprocess.extract_dir)
@@ -1167,7 +1146,14 @@ class DLERApp:
     def _download_thread(self, nzb_path: Path) -> None:
         """Background download."""
         self._stop_requested = False        # fresh download — clear any prior STOP
-        self._purge_download_temp("download-start")
+        from contextlib import ExitStack
+        from copy import deepcopy
+        from ..core.workspace import check_layout, WorkArea, WorkError
+        from ..core.failed_keep import _folder_name
+        stack = ExitStack()
+        job = None
+        published = None
+        self._work_job = None
         self._active_processor = None
         streaming_pp = None  # Streaming post-processor for early PAR2
         streaming_extractor = None  # Streaming RAR extractor
@@ -1200,6 +1186,10 @@ class DLERApp:
 
         try:
             self._last_pp_result = None
+            self._job_config = cfg = deepcopy(self._config)
+            workspace = stack.enter_context(WorkArea(check_layout(cfg)))
+            self._work_job = job = workspace.new_job()
+            self._purge_download_temp("download-start")
             if self._turbo_engine is None or getattr(self, "_refresh_engine", False):
                 self._refresh_engine = False
                 self._init_engine()
@@ -1209,9 +1199,12 @@ class DLERApp:
                 self._state.is_downloading = False
                 return
 
+            # Reset on every job, even if the NNTP engine is being reused.
+            self._turbo_engine.output_dir = job.data
+
             # === NZB ANALYSIS: Get metadata before download ===
             from ..core.nzb_parser import scan_nzb
-            use_mp = bool(self._config.turbo.use_multiprocess)
+            use_mp = bool(cfg.turbo.use_multiprocess)
             parse_start = time.time()
             overview = scan_nzb(nzb_path, keep_segments=not use_mp)
             parse_end = time.time()
@@ -1231,13 +1224,15 @@ class DLERApp:
             except Exception as e:
                 logger.warning(f"[NZB] Could not extract password: {e}")
 
-            if (self._config and
-                self._config.postprocess.enabled and
-                self._config.postprocess.extract_dir):
+            if (cfg and
+                cfg.postprocess.enabled and
+                cfg.postprocess.extract_dir):
                 try:
                     from ..core.post_processor import quick_nzb_analysis
 
                     release_title, has_archives, is_obfuscated = quick_nzb_analysis(nzb_path, overview)
+
+                    release_title = _folder_name(release_title)
 
                     # === ADAPTIVE CLASSIFICATION: Analyze NZB before download ===
                     extraction_plan = None
@@ -1264,10 +1259,10 @@ class DLERApp:
 
                     if not has_archives:
                         # Download to scratch so destination writes can overlap reception.
-                        final_dir = Path(self._config.postprocess.extract_dir) / release_title
+                        final_dir = Path(cfg.postprocess.extract_dir) / release_title
                         direct_final_dir = final_dir
 
-                        direct_scratch_dir = Path(self._config.download.output_dir) / release_title
+                        direct_scratch_dir = job.data
                         direct_scratch_dir.mkdir(parents=True, exist_ok=True)
 
                         self._turbo_engine.output_dir = direct_scratch_dir
@@ -1278,12 +1273,12 @@ class DLERApp:
                         )
                     else:
                         # Has archives → use temp dir (normal flow)
-                        self._turbo_engine.output_dir = Path(self._config.download.output_dir)
+                        self._turbo_engine.output_dir = job.data
                         logger.info(f"NORMAL FLOW: Archives detected, downloading to temp dir")
 
                 except Exception as e:
                     logger.warning(f"NZB analysis failed: {e}, using normal flow")
-                    self._turbo_engine.output_dir = Path(self._config.download.output_dir)
+                    self._turbo_engine.output_dir = job.data
 
             # Get actual download dir after potential override
             download_dir = self._turbo_engine.output_dir
@@ -1299,8 +1294,8 @@ class DLERApp:
                            if rar_order else download_first(vols7 or []))
             named_rar = any(rar_volume_index_from_filename(name) is not None
                             for name in (_nzb_names or [f.filename for f in overview.files]))
-            can_extract = bool(self._config.postprocess.enabled and self._config.postprocess.extract_dir
-                               and self._config.postprocess.auto_extract and has_archives
+            can_extract = bool(cfg.postprocess.enabled and cfg.postprocess.extract_dir
+                               and cfg.postprocess.auto_extract and has_archives
                                and not direct_to_destination)
             # Do not assume NZB order for ambiguous, gapped or multiple RAR sets.
             use_archive_events = can_extract and (
@@ -1311,14 +1306,14 @@ class DLERApp:
 
 
             # === STREAMING PAR2: Setup early verification ===
-            if (not use_mp and not use_archive_events and self._config.postprocess.enabled and
-                getattr(self._config.postprocess, 'streaming_par2', False)):
+            if (not use_mp and not use_archive_events and cfg.postprocess.enabled and
+                getattr(cfg.postprocess, 'streaming_par2', False)):
                 try:
                     from ..core.post_processor import StreamingPostProcessor
 
                     streaming_pp = StreamingPostProcessor(
                         download_dir=download_dir,
-                        par2_path=getattr(self._config.postprocess, 'par2_path', None),
+                        par2_path=getattr(cfg.postprocess, 'par2_path', None),
                         on_early_issue=lambda msg: self._queue_info_var.set(f"PAR2: {msg[:25]}..."),
                         on_progress=lambda msg, _: logger.debug(f"Streaming PAR2: {msg}")
                     )
@@ -1335,12 +1330,12 @@ class DLERApp:
                 try:
                     from ..core.post_processor import StreamingExtractor
 
-                    extract_dir = Path(self._config.postprocess.extract_dir)
+                    extract_dir = Path(cfg.postprocess.extract_dir)
 
                     streaming_extractor = StreamingExtractor(
                         download_dir=download_dir,
                         extract_dir=extract_dir / release_title,
-                        sevenzip_path=getattr(self._config.postprocess, 'sevenzip_path', None),
+                        sevenzip_path=getattr(cfg.postprocess, 'sevenzip_path', None),
                         password=nzb_password,  # Password from NZB metadata
                         max_parallel=2,  # Conservative during download
                         threads_per_extraction=4,
@@ -1379,7 +1374,7 @@ class DLERApp:
                 try:
                     from ..core.post_processor import StreamingRouter
 
-                    router_extract_dir = Path(self._config.postprocess.extract_dir) / release_title
+                    router_extract_dir = Path(cfg.postprocess.extract_dir) / release_title
                     router = StreamingRouter(
                         extract_dir=router_extract_dir,
                         password=nzb_password,  # Same password StreamingExtractor uses
@@ -1487,7 +1482,7 @@ class DLERApp:
                     from ..core.drain_controller import DrainController
                     from ..core.overlapped_unrar import OverlappedUnrar
                     from ..core.overlapped_7z import Overlapped7z
-                    target = Path(self._config.postprocess.extract_dir) / release_title
+                    target = Path(cfg.postprocess.extract_dir) / release_title
                     _ou_box = {}
                     def _extract_progress(_n, _name=""):
                         self._feed.final(done_bytes=_n, total_bytes=_ou_box["ou"].unpacked_seen, kind="extract")
@@ -1601,7 +1596,7 @@ class DLERApp:
                         # per-child totals the workers report through the shared array.
                         self._state.connections_active = agg.get("connections", 0)
                         self._state.connections_total = getattr(
-                            self._config.server, "connections", self._state.connections_active)
+                            cfg.server, "connections", self._state.connections_active)
                         self._state.queue_raw = agg.get("raw_queue", 0)
                         self._state.queue_write = agg.get("write_queue", 0)
                     except Exception:
@@ -1659,12 +1654,12 @@ class DLERApp:
                         nzb_path,
                         mp_server_config,
                         mp_output_dir,
-                        num_processes=getattr(self._config.turbo, "num_processes", 0),
+                        num_processes=getattr(cfg.turbo, "num_processes", 0),
                         turbo_kwargs={
-                            **self._config.turbo.engine_kwargs(),
+                            **cfg.turbo.engine_kwargs(),
                             "hide_incomplete": overlap_unrar is not None,
                             "first_files": first_files,
-                            **self._config.turbo.spool_kwargs(),
+                            **cfg.turbo.spool_kwargs(),
                         },
                         files_meta=[(f.index, f.total_bytes) for f in overview.files if f.segment_count],
                         progress_cb=_mp_progress,
@@ -1882,11 +1877,11 @@ class DLERApp:
 
                 # === POST-PROCESSING (PAR2 + Extraction) ===
                 logger.info(f"Download complete, checking post-processing...")
-                logger.info(f"Config exists: {self._config is not None}")
-                if self._config:
-                    logger.info(f"Postprocess enabled: {self._config.postprocess.enabled}")
+                logger.info(f"Config exists: {cfg is not None}")
+                if cfg:
+                    logger.info(f"Postprocess enabled: {cfg.postprocess.enabled}")
 
-                if self._config and self._config.postprocess.enabled:
+                if cfg and cfg.postprocess.enabled:
                     # === POST-PROCESSING ===
                     # Get early PAR2 result from streaming verification if available
                     early_par2_result = None
@@ -1904,7 +1899,7 @@ class DLERApp:
                     should_skip_extraction = (streaming_extracted_files > 0 and not remaining_archives)
                     # Path the streaming layer wrote to (StreamingExtractor by default).
                     streaming_path = (
-                        Path(self._config.postprocess.extract_dir) / release_title
+                        Path(cfg.postprocess.extract_dir) / release_title
                         if should_skip_extraction else None
                     )
 
@@ -2041,7 +2036,12 @@ class DLERApp:
                             pass
                     logger.info("Post-processing finished")
                 else:
-                    logger.info("Post-processing disabled or no config")
+                    # Never leave completed downloads in a disposable location.
+                    published = job.publish(nzb_path.stem)
+                    self._say("log.raw_completed", "success", path=published)
+                    self._finish_release("done", dest=str(published),
+                                         files=sum(f.is_file() for f in published.iterdir()),
+                                         size=self._state.downloaded_bytes)
             else:
                 # Download incomplete - but we can try PAR2 repair!
                 logger.warning("Download returned False - attempting PAR2 repair...")
@@ -2063,7 +2063,7 @@ class DLERApp:
                     self._say("log.server_refused", "error")
                     self._finish_release("failed", _m.Failure(_m.F_SERVER, _msg), message=_msg)
                 # Still attempt post-processing with PAR2 repair
-                elif self._config and self._config.postprocess.enabled:
+                elif cfg and cfg.postprocess.enabled:
                     # Get downloaded bytes for logging
                     if use_mp:
                         downloaded_bytes = _agg.get("bytes_downloaded", 0)
@@ -2143,7 +2143,7 @@ class DLERApp:
                 self._fire_post_script(self._build_script_context(
                     release=release_title,
                     nzb=nzb_path,
-                    output_dir=self._config.download.output_dir,
+                    output_dir=str(published or download_dir),
                     extract_dir=(getattr(pp, "extract_path", "") if pp else ""),
                     success=bool(success),
                     repaired=(getattr(pp, "par2_repaired", False) if pp else False),
@@ -2152,7 +2152,7 @@ class DLERApp:
                     duration_s=download_write_s,           # tight download window (was `elapsed`)
                     segments_done=self._state.segments_done,
                     segments_total=(self._state.segments_total or getattr(self._state, "nzb_segments_total", 0)),
-                    connections=self._config.server.connections,
+                    connections=cfg.server.connections,
                     num_processes=(self._mp_last_agg or {}).get("processes", 1),
                     # Real drain mode: engaged + ok means the inner file was
                     # streamed to the destination by the overlapped demux; aborted means it
@@ -2171,10 +2171,25 @@ class DLERApp:
                 logger.warning(f"[POST-SCRIPT] hook error: {e}")
 
         except Exception as e:
+            success = False
             logger.error(f"Download error: {e}")
             self._queue_info_var.set(f"Error: {e}")
             self._say("log.error", "error", error=e)
         finally:
+            try:
+                if job is not None:
+                    # Preserve every unclaimed input (including archives kept by request).
+                    if (not self._stop_requested and published is None
+                            and job.owns_data() and any(job.data.iterdir())
+                            and getattr(self._last_pp_result, "success", False)):
+                        saved = job.publish(nzb_path.stem)
+                        self._say("log.raw_completed", "success", path=saved)
+                    job.close(discard=self._stop_requested)
+            except Exception:
+                logger.exception("Could not finalize the private working folder. Inputs preserved.")
+            finally:
+                self._work_job = self._job_config = None
+                stack.close()
             # Every release ends with an outcome, whatever path it took.
             try:
                 if self._feed.active:
@@ -2223,6 +2238,7 @@ class DLERApp:
             skip_extraction: If True, skip archive extraction (streaming already did it)
             streaming_extract_path: Path where streaming extractor put files
         """
+        cfg = getattr(self, "_job_config", None) or self._config
         logger.info(f"=== _run_post_processing called for {nzb_path.name} ===")
         try:
             from ..core.post_processor import PostProcessor
@@ -2232,8 +2248,8 @@ class DLERApp:
             logger.info(f"Starting post-processing for {nzb_path.name}")
 
             # Get download directory (use actual if provided, else config)
-            download_dir = actual_download_dir or Path(self._config.download.output_dir)
-            extract_dir = Path(self._config.postprocess.extract_dir)
+            download_dir = actual_download_dir or self._work_job.data
+            extract_dir = Path(cfg.postprocess.extract_dir)
 
             if direct_to_destination:
                 logger.info(f"DIRECT-TO-DESTINATION mode: files already at {download_dir}")
@@ -2301,8 +2317,8 @@ class DLERApp:
 
             logger.info(f"Download dir: {download_dir}")
             logger.info(f"Extract dir: {extract_dir}")
-            logger.info(f"PAR2 path: {self._config.postprocess.par2_path or 'auto-detect'}")
-            logger.info(f"7z path: {self._config.postprocess.sevenzip_path or 'auto-detect'}")
+            logger.info(f"PAR2 path: {cfg.postprocess.par2_path or 'auto-detect'}")
+            logger.info(f"7z path: {cfg.postprocess.sevenzip_path or 'auto-detect'}")
             if early_par2_result:
                 logger.info(f"Early PAR2 result: {early_par2_result}")
 
@@ -2312,15 +2328,15 @@ class DLERApp:
             processor = PostProcessor(
                 download_dir=download_dir,
                 extract_dir=effective_extract_dir,
-                par2_path=self._config.postprocess.par2_path or None,
-                sevenzip_path=self._config.postprocess.sevenzip_path or None,
-                cleanup_after_extract=self._config.postprocess.cleanup_after_extract,
+                par2_path=cfg.postprocess.par2_path or None,
+                sevenzip_path=cfg.postprocess.sevenzip_path or None,
+                cleanup_after_extract=cfg.postprocess.cleanup_after_extract,
                 on_progress=progress_callback
             )
 
             # par2cmdline-turbo: 0 = tuned for the machine and the release (par2_runner.tune_par2)
-            processor.par2_threads = getattr(self._config.postprocess, "par2_threads", 0)
-            processor.par2_memory_mb = getattr(self._config.postprocess, "par2_memory_mb", 0)
+            processor.par2_threads = getattr(cfg.postprocess, "par2_threads", 0)
+            processor.par2_memory_mb = getattr(cfg.postprocess, "par2_memory_mb", 0)
             logger.info(f"PostProcessor created. PAR2={processor.par2_path}, 7z={processor.sevenzip_path}")
             logger.info(f"Calling processor.process(direct_to_destination={direct_to_destination}, skip_extraction={skip_extraction})...")
 
@@ -2438,37 +2454,38 @@ class DLERApp:
         from ..core.turbo_engine_v2 import TurboEngineV2
         from ..core.fast_nntp import ServerConfig
 
-        if not self._config:
+        cfg = getattr(self, "_job_config", None) or self._config
+        if not cfg:
             return
 
         try:
             self._queue_info_var.set(f"Connecting...")
 
             server_config = ServerConfig(
-                host=self._config.server.host,
-                port=self._config.server.port,
-                username=self._config.server.username,
-                password=self._config.server.password,
-                use_ssl=self._config.server.use_ssl,
-                connections=self._config.server.connections,
-                timeout=self._config.server.timeout
+                host=cfg.server.host,
+                port=cfg.server.port,
+                username=cfg.server.username,
+                password=cfg.server.password,
+                use_ssl=cfg.server.use_ssl,
+                connections=cfg.server.connections,
+                timeout=cfg.server.timeout
             )
 
-            output_dir = Path(self._config.download.output_dir)
+            output_dir = self._work_job.data
             output_dir.mkdir(parents=True, exist_ok=True)
 
             self._turbo_engine = TurboEngineV2(
                 server_config=server_config,
                 output_dir=output_dir,
-                download_threads=self._config.server.connections,
+                download_threads=cfg.server.connections,
                 on_progress=self._on_progress,
-                **self._config.turbo.engine_kwargs(),
-                **self._config.turbo.spool_kwargs(),
+                **cfg.turbo.engine_kwargs(),
+                **cfg.turbo.spool_kwargs(),
             )
 
             # Opening sockets belongs to download_nzb, once the release is known.
             self._state.connections_active = 0
-            self._state.connections_total = self._config.server.connections
+            self._state.connections_total = cfg.server.connections
 
         except Exception as e:
             logger.error(f"Init failed: {e}")

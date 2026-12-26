@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """DLER single-file Windows x64 build for CPython 3.14t."""
 import sys
+import hashlib
 import sysconfig
 from pathlib import Path
 
@@ -13,6 +14,12 @@ if (sys.version_info[:2] != (3, 14) or sysconfig.get_platform() != "win-amd64"
 decoder = Path("src/native/yenc_turbo.cp314t-win_amd64.pyd")
 if not decoder.is_file():
     raise SystemExit(f"Missing native decoder: {decoder}")
+
+stamp = decoder.parent / "build" / "decoder.sha256"
+inputs = [decoder.with_name("yenc_turbo.cpp"), decoder.with_name("setup.py"), decoder]
+if not stamp.is_file() or stamp.read_text("ascii").split() != [
+        hashlib.sha256(f.read_bytes()).hexdigest() for f in inputs]:
+    raise SystemExit("Native decoder missing or stale. Use build.bat to rebuild DLER.")
 
 dnd_datas, dnd_binaries, dnd_hiddenimports = collect_all('tkinterdnd2')
 src_hiddenimports = collect_submodules('src')
@@ -29,7 +36,7 @@ hiddenimports = [
 ] + src_hiddenimports + dnd_hiddenimports + pystray_hiddenimports
 
 excludes = [
-    'numba', 'torch', 'tensorflow', 'scipy', 'matplotlib', 'pandas',
+    'torch', 'tensorflow', 'scipy', 'matplotlib', 'pandas',
     'PySide6', 'PyQt5', 'PyQt6', 'pyqtgraph',
     'IPython', 'jupyter', 'pytest', 'opencv', 'cv2',
     'cupy', 'cupy_backends', 'cupyx', 'fastrlock',

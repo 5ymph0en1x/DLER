@@ -267,6 +267,10 @@ STRINGS = {
     "set.close": {"fr": "Fermer", "en": "Close"},
     "set.browse": {"fr": "Parcourir…", "en": "Browse…"},
     "set.autosave": {"fr": "Enregistrement automatique", "en": "Saved automatically"},
+    "set.token_required": {"fr": "Jeton requis (ASCII sans espaces)", "en": "Enter a token (ASCII, no spaces)"},
+    "set.work_invalid": {"fr": "Dossier de travail invalide", "en": "Invalid working folder"},
+    "log.raw_completed": {"fr": "Fichiers enregistrés dans {path}", "en": "Files saved in {path}"},
+    "log.kept_protected": {"fr": "Dossier conservé par précaution", "en": "Folder preserved for safety"},
     "set.saved": {"fr": "Enregistré", "en": "Saved"},
     "set.save_failed": {"fr": "Enregistrement impossible", "en": "Could not save"},
     "set.save_error": {"fr": "Erreur d'enregistrement (voir le journal)", "en": "Save error (see the log)"},
@@ -290,10 +294,8 @@ STRINGS = {
     "set.server.timeout": {"fr": "Délai d'attente", "en": "Timeout"},
     "set.dl.section": {"fr": "Dossier de travail", "en": "Working folder"},
     "set.dl.folder": {"fr": "Emplacement", "en": "Location"},
-    "set.dl.folder_hint": {"fr": "Les fichiers y sont reçus avant d'être vérifiés et extraits, puis il est vidé. "
-                                 "Choisissez un dossier réservé à DLER, de préférence sur un SSD.",
-                           "en": "Files are received here before being verified and extracted, then it is emptied. "
-                                 "Pick a folder used by DLER only, preferably on an SSD."},
+    "set.dl.folder_hint": {"fr": "DLER utilise un sous-dossier privé. Sans traitement automatique, les fichiers restent dans Completed.",
+                           "en": "DLER uses a private subfolder. With processing off, files are saved in Completed."},
     "set.dl.retry_section": {"fr": "En cas d'erreur", "en": "On error"},
     "set.dl.retries": {"fr": "Nouvelles tentatives", "en": "Retries"},
     "set.dl.per_article": {"fr": "par article", "en": "per article"},

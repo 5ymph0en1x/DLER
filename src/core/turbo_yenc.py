@@ -1,29 +1,10 @@
-"""
-Turbo yEnc Decoder - Native C++ / Numba JIT Accelerated
-=======================================================
-
-Ultra-fast yEnc decoding with multiple backends:
-1. Native C++ module (fastest, releases GIL) - NO NUMPY REQUIRED
-2. Numba JIT compilation (fast, pure Python)
-3. NumPy fallback (slowest but always works)
-
-Key optimizations:
-- C++ with GIL release for true parallelism
-- Numba JIT compilation with parallel=True
-- Pre-computed lookup tables
-- Vectorized operations with NumPy
-- Zero-copy buffer operations where possible
-"""
+"""Native AVX2 yEnc decoder with a lazy NumPy fallback."""
 
 import zlib
 from typing import Tuple, Optional
 from dataclasses import dataclass
 
-# NumPy is optional - only needed for the Numba/fallback backends. It is
-# imported BELOW, and only when the native decoder is unavailable: every spawned
-# download worker imports this module, and numpy costs ~150 ms per spawn (and
-# 27 MB of the frozen exe) for code that never runs when the native module is
-# present.
+# Load NumPy only in a worker for which the extension is unavailable.
 HAS_NUMPY = False
 np = None
 
@@ -58,32 +39,9 @@ if not NATIVE_AVAILABLE:
     except ImportError:
         pass
 
-# Try to import numba, fall back to pure numpy if not available
-NUMBA_AVAILABLE = False
-if not NATIVE_AVAILABLE and HAS_NUMPY:
-    try:
-        from numba import jit, prange, uint8, uint32, boolean
-        from numba.typed import List as NumbaList
-        NUMBA_AVAILABLE = True
-    except ImportError:
-        # Dummy decorator
-        def jit(*args, **kwargs):
-            def decorator(func):
-                return func
-            return decorator
-        prange = range
-else:
-    # Dummy decorator when numpy not available
-    def jit(*args, **kwargs):
-        def decorator(func):
-            return func
-        return decorator
-    prange = range
-
 # Pre-compute lookup tables (only if numpy available)
 YENC_DECODE_TABLE = None
 YENC_ESCAPE_TABLE = None
-CRC32_TABLE = None
 
 if HAS_NUMPY:
     # Pre-compute yEnc decode table (42 offset, wrap at 256)
@@ -91,17 +49,6 @@ if HAS_NUMPY:
 
     # Escape sequences: =yXX means (XX - 64 - 42) & 0xFF
     YENC_ESCAPE_TABLE = np.array([(i - 64 - 42) & 0xFF for i in range(256)], dtype=np.uint8)
-
-    # CRC32 lookup table (IEEE polynomial)
-    CRC32_TABLE = np.zeros(256, dtype=np.uint32)
-    for i in range(256):
-        crc = np.uint32(i)
-        for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ np.uint32(0xEDB88320)
-            else:
-                crc >>= 1
-        CRC32_TABLE[i] = crc
 
 
 @dataclass
@@ -120,112 +67,44 @@ class YEncResult:
     crc_checked: bool = False
 
 
-if NUMBA_AVAILABLE:
-    @jit(nopython=True, fastmath=True, cache=True)
-    def _decode_yenc_numba(src: "np.ndarray", decode_table: "np.ndarray",
-                           escape_table: "np.ndarray") -> "Tuple[np.ndarray, int]":
-        """
-        Numba-accelerated yEnc decoding core.
+def _decode_yenc_numpy(src: "np.ndarray", decode_table: "np.ndarray",
+                       escape_table: "np.ndarray") -> "Tuple[np.ndarray, int]":
+    """NumPy fallback for yEnc decoding.
 
-        Returns decoded data and actual length.
-        """
-        src_len = len(src)
-        # Allocate output buffer (max same size as input)
-        out = np.empty(src_len, dtype=np.uint8)
-
-        out_idx = 0
-        i = 0
-
-        while i < src_len:
-            byte = src[i]
-
-            if byte == 61:  # '=' escape character
-                i += 1
-                if i < src_len:
-                    out[out_idx] = escape_table[src[i]]
-                    out_idx += 1
-            elif byte != 13 and byte != 10:  # Skip CR/LF
-                out[out_idx] = decode_table[byte]
-                out_idx += 1
-
-            i += 1
-
-        return out, out_idx
-
-    @jit(nopython=True, fastmath=True, cache=True)
-    def _crc32_numba(data: "np.ndarray", length: int, table: "np.ndarray") -> "np.uint32":
-        """
-        Numba-accelerated CRC32 calculation.
-        """
-        crc = np.uint32(0xFFFFFFFF)
-
-        for i in range(length):
-            crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8)
-
-        return crc ^ np.uint32(0xFFFFFFFF)
-
-    @jit(nopython=True, parallel=True, fastmath=True, cache=True)
-    def _decode_batch_numba(segments: list, decode_table: "np.ndarray",
-                            escape_table: "np.ndarray") -> list:
-        """
-        Decode multiple segments in parallel using Numba.
-        """
-        results = []
-        n = len(segments)
-
-        for i in prange(n):
-            src = segments[i]
-            decoded, length = _decode_yenc_numba(src, decode_table, escape_table)
-            results.append((decoded[:length], length))
-
-        return results
-
-else:
-    # Fallback pure NumPy implementation (vectorized, spec-correct escapes)
-    def _decode_yenc_numba(src: "np.ndarray", decode_table: "np.ndarray",
-                           escape_table: "np.ndarray") -> "Tuple[np.ndarray, int]":
-        """NumPy fallback for yEnc decoding.
-
-        CR/LF are dropped first (escape pairs never span a line break in valid
-        yEnc), then the byte following each '=' is decoded via the escape table
-        and the '=' markers themselves are removed.
-        """
-        data = src[(src != 13) & (src != 10)]
-        n = len(data)
-        if n == 0:
-            return data.copy(), 0
-        out = decode_table[data]
-        esc_idx = np.flatnonzero(data == 61)
-        if len(esc_idx) == 0:
-            return out, n
-        # True escape starters only: an '=' immediately following a starter is
-        # that starter's escaped byte, not a new escape (never occurs in valid
-        # yEnc, but stay correct on malformed input).
-        starters = []
-        prev_starter = -2
-        for i in esc_idx:
-            if i == prev_starter + 1:
-                continue
-            starters.append(i)
-            prev_starter = i
-        starters_arr = np.asarray(starters, dtype=np.int64)
-        targets = starters_arr + 1
-        targets = targets[targets < n]
-        out[targets] = escape_table[data[targets]]
-        keep = np.ones(n, dtype=np.bool_)
-        keep[starters_arr] = False
-        out = out[keep]
-        return out, len(out)
-
-    def _crc32_numba(data: "np.ndarray", length: int, table: "np.ndarray") -> "np.uint32":
-        """NumPy fallback for CRC32."""
-        import zlib
-        return zlib.crc32(data[:length].tobytes()) & 0xFFFFFFFF
-
+    CR/LF are dropped first (escape pairs never span a line break in valid
+    yEnc), then the byte following each '=' is decoded via the escape table
+    and the '=' markers themselves are removed.
+    """
+    data = src[(src != 13) & (src != 10)]
+    n = len(data)
+    if n == 0:
+        return data.copy(), 0
+    out = decode_table[data]
+    esc_idx = np.flatnonzero(data == 61)
+    if len(esc_idx) == 0:
+        return out, n
+    # True escape starters only: an '=' immediately following a starter is
+    # that starter's escaped byte, not a new escape (never occurs in valid
+    # yEnc, but stay correct on malformed input).
+    starters = []
+    prev_starter = -2
+    for i in esc_idx:
+        if i == prev_starter + 1:
+            continue
+        starters.append(i)
+        prev_starter = i
+    starters_arr = np.asarray(starters, dtype=np.int64)
+    targets = starters_arr + 1
+    targets = targets[targets < n]
+    out[targets] = escape_table[data[targets]]
+    keep = np.ones(n, dtype=np.bool_)
+    keep[starters_arr] = False
+    out = out[keep]
+    return out, len(out)
 
 class TurboYEncDecoder:
     """
-    High-performance yEnc decoder using Numba JIT.
+    Decode article payloads and validate their CRC.
 
     Usage:
         decoder = TurboYEncDecoder()
@@ -237,13 +116,6 @@ class TurboYEncDecoder:
     def __init__(self):
         self.decode_table = YENC_DECODE_TABLE
         self.escape_table = YENC_ESCAPE_TABLE
-        self.crc_table = CRC32_TABLE
-
-        # Warm up JIT compilation (only if numpy available)
-        if NUMBA_AVAILABLE and HAS_NUMPY:
-            dummy = np.array([65, 66, 67], dtype=np.uint8)
-            _decode_yenc_numba(dummy, self.decode_table, self.escape_table)
-            _crc32_numba(dummy, 3, self.crc_table)
 
     def decode(self, raw_data: bytes) -> Optional[YEncResult]:
         """
@@ -314,13 +186,13 @@ class TurboYEncDecoder:
                 # released) is ~3.5x faster than the module's slice-by-16.
                 actual_crc = zlib.crc32(decoded_bytes)
             elif HAS_NUMPY:
-                # Fallback to Numba/NumPy
+                # Fallback to NumPy
                 src_array = np.frombuffer(encoded_data, dtype=np.uint8)
-                decoded_array, decoded_len = _decode_yenc_numba(
+                decoded_array, decoded_len = _decode_yenc_numpy(
                     src_array, self.decode_table, self.escape_table
                 )
-                actual_crc = _crc32_numba(decoded_array, decoded_len, self.crc_table)
                 decoded_bytes = bytes(decoded_array[:decoded_len])
+                actual_crc = zlib.crc32(decoded_bytes)
             else:
                 # No decoder available
                 return None
@@ -354,7 +226,7 @@ class TurboYEncDecoder:
                 return _native.decode(body_data)
             elif HAS_NUMPY:
                 src_array = np.frombuffer(body_data, dtype=np.uint8)
-                decoded_array, decoded_len = _decode_yenc_numba(
+                decoded_array, decoded_len = _decode_yenc_numpy(
                     src_array, self.decode_table, self.escape_table
                 )
                 return bytes(decoded_array[:decoded_len])
@@ -388,7 +260,7 @@ class TurboYEncDecoder:
         return header[start:end].strip()
 
 
-# Global decoder instance (reuse for JIT cache benefits)
+# Global decoder instance
 _decoder = None
 
 def get_decoder() -> TurboYEncDecoder:

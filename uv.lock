@@ -28,7 +28,7 @@ wheels = [
 
 [[package]]
 name = "dler"
-version = "3.0.0"
+version = "3.0.1"
 source = { virtual = "." }
 dependencies = [
     { name = "diskcache", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'" },

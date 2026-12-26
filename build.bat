@@ -5,10 +5,19 @@ set "UV_PROJECT_ENVIRONMENT=.venv"
 set "PYTHONPATH="
 set "PYTHONDONTWRITEBYTECODE=1"
 setlocal
-rem pycryptodomex may need a local extension build for CPython 3.14t.
+rem Use the x64 toolchain for dependencies and a fresh native decoder.
 if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" call :load_msvc
 if /i "%VSCMD_ARG_TGT_ARCH%"=="x64" set "DISTUTILS_USE_SDK=1"
 uv sync --locked --python 3.14t --extra build || exit /b 1
+where cl.exe >nul 2>nul || (
+    echo Install the Visual Studio x64 C++ build tools and Windows SDK.
+    exit /b 1
+)
+pushd src\native || exit /b 1
+"..\..\.venv\Scripts\python.exe" -B setup.py build_ext --inplace --force
+set "NATIVE_RC=%ERRORLEVEL%"
+popd
+if not "%NATIVE_RC%"=="0" exit /b 1
 endlocal
 rem Resolve libraries from Windows and the Python environment only.
 set "PATH=%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem"

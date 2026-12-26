@@ -1,23 +1,16 @@
-"""Keep the files of a failed release aside instead of purging them.
-
-The work folder is purged before every download, so a failure used to leave
-nothing to examine. A failed release now moves, whole, into
-``<work>/_echecs/<release>`` (same disk: a rename, not a copy), which the
-purge skips. Nothing here raises: keeping files is a courtesy, it must never
-break the queue.
-"""
+"""Keep and reclaim only marked failures inside a locked DLER workspace."""
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import time
 from pathlib import Path
 from typing import Optional, Tuple
 
-logger = logging.getLogger(__name__)
+from .workspace import (KEEP_DIR, KEPT_MARK, WorkArea, WorkJob, _check_path,
+                        _stamp, owned, safe_tree, unique_target)
 
-KEEP_DIR = "_echecs"
+logger = logging.getLogger(__name__)
 _FORBIDDEN = '<>:"/\\|?*'
 _RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
 
@@ -27,7 +20,7 @@ def _folder_name(release_name) -> str:
     text = text.strip(" .")[:120].strip(" .")
     if not text:
         return "release"
-    return "_" + text if text.upper() in _RESERVED else text
+    return "_" + text if text.split(".")[0].upper() in _RESERVED else text
 
 
 def _tree_size(path: Path) -> int:
@@ -37,7 +30,7 @@ def _tree_size(path: Path) -> int:
             return path.stat().st_size
         for p in path.rglob("*"):
             try:
-                if p.is_file():
+                if p.is_file() and p != path / KEPT_MARK:
                     total += p.stat().st_size
             except OSError:
                 pass
@@ -51,137 +44,88 @@ def kept_size(kept_dir) -> int:
     return _tree_size(Path(kept_dir)) if kept_dir else 0
 
 
-def purge_scratch(scratch) -> Tuple[int, int]:
-    """Remove everything in the work folder except what was kept aside.
-    Returns (entries removed, bytes freed by the files removed directly)."""
-    try:
-        root = Path(scratch)
-        entries = list(root.iterdir()) if root.is_dir() else []
-    except OSError:
+def purge_scratch(workspace) -> Tuple[int, int]:
+    """Legacy bare paths are never a deletion capability."""
+    if not isinstance(workspace, WorkArea):
         return 0, 0
-    removed = freed = 0
-    for entry in entries:
-        if entry.name == KEEP_DIR:
-            continue
-        try:
-            if entry.is_file() or entry.is_symlink():
-                size = entry.stat().st_size
-                entry.unlink()
-                freed += size
-                removed += 1
-            elif entry.is_dir():
-                shutil.rmtree(entry, ignore_errors=True)
-                removed += 1
-        except OSError:
-            pass
-    return removed, freed
+    return workspace.reclaim()
 
 
-def keep_failed_release(scratch, release_name, retries: int = 10, wait: float = 0.1
+def keep_failed_release(job, release_name, retries: int = 10, wait: float = 0.1
                         ) -> Tuple[Optional[Path], int]:
-    """Move everything in the work folder into ``_echecs/<release>``.
-
-    Returns (the folder, bytes moved), or (None, 0) when there was nothing to
-    keep. An entry that cannot be moved (still held open) stays where it is:
-    the next purge takes it."""
-    try:
-        root = Path(scratch)
-        entries = [e for e in root.iterdir() if e.name != KEEP_DIR] if root.is_dir() else []
-    except OSError:
-        return None, 0
-    if not entries:
+    """Only move files from the active job. Never sweep the configured parent."""
+    if not isinstance(job, WorkJob) or not job.owns_data() or not safe_tree(job.data):
         return None, 0
     try:
-        base = root / KEEP_DIR
+        entries = list(job.data.iterdir())
+        if not entries:
+            return None, 0
+        base = job.workspace.area / KEEP_DIR
         base.mkdir(exist_ok=True)
-        name = _folder_name(release_name)
-        target = base / name
-        n = 2
-        while target.exists():
-            target = base / f"{name}-{n}"
-            n += 1
+        _check_path(base)
+        target = unique_target(base, release_name)
         target.mkdir()
-    except OSError as e:
-        logger.warning("[KEEP] cannot create the keep folder in %s (%s)", scratch, e)
+        _stamp(target, KEPT_MARK, "failed")
+        for f in entries:
+            for attempt in range(max(1, retries)):
+                if not job.owns_data() or not owned(target, KEPT_MARK, "failed"):
+                    return None, 0
+                try:
+                    f.rename(target / f.name)
+                    break
+                except OSError:
+                    if attempt + 1 < retries:
+                        time.sleep(wait)
+                    else:
+                        logger.warning("Locked file left in original job directory")
+        return target, kept_size(target)
+    except OSError as exc:
+        logger.warning("Failed files preserved in their current location: %s", exc)
         return None, 0
-    moved = 0
-    for entry in entries:
-        size = _tree_size(entry)
-        for attempt in range(max(1, retries)):
-            try:
-                os.replace(entry, target / entry.name)
-                moved += size
-                break
-            except OSError as e:
-                if attempt + 1 >= max(1, retries):
-                    logger.warning("[KEEP] left in place: %s (%s)", entry.name, e)
-                else:
-                    time.sleep(wait)
-    if moved == 0 and not any(target.iterdir()):
-        try:
-            target.rmdir()
-        except OSError:
-            pass
-        return None, 0
-    return target, moved
 
 
-def prune_kept(scratch, keep_latest: int = 1) -> int:
-    """Delete all kept releases except the ``keep_latest`` most recent.
-    Returns how many were deleted."""
+def _kept(workspace):
+    if not isinstance(workspace, WorkArea) or not workspace.valid():
+        return []
+    base = workspace.area / KEEP_DIR
     try:
-        base = Path(scratch) / KEEP_DIR
-        folders = [d for d in base.iterdir() if d.is_dir()] if base.is_dir() else []
-        folders.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+        _check_path(base)
+        return sorted((d for d in base.iterdir() if owned(d, KEPT_MARK, "failed")),
+                      key=lambda d: d.stat().st_mtime)
     except OSError:
-        return 0
-    deleted = 0
-    for old in folders[max(0, keep_latest):]:
-        shutil.rmtree(old, ignore_errors=True)
-        if not old.exists():
-            deleted += 1
-    return deleted
+        return []
 
 
-def make_room(scratch, needed_bytes, free_bytes=None) -> list:
-    """Delete kept failures, oldest first, until the work disk has
-    ``needed_bytes`` free. Returns the folders deleted (as strings).
+def discard_kept(kept_dir, workspace=None) -> bool:
+    if not kept_dir or not isinstance(workspace, WorkArea) or not workspace.valid():
+        return False
+    path = Path(kept_dir)
+    if (path.parent != workspace.area / KEEP_DIR or path.name in ("", ".", "..")
+            or not owned(path, KEPT_MARK, "failed") or not safe_tree(path)):
+        return False
+    try:
+        shutil.rmtree(path)
+        return True
+    except OSError:
+        return False
 
-    Failures are kept until the user dismisses them; this is the one
-    exception, so that old failures can never prevent a new download."""
+
+def prune_kept(workspace, keep_latest: int = 1) -> int:
+    folders = _kept(workspace)
+    limit = max(0, len(folders) - max(0, keep_latest))
+    return sum(discard_kept(d, workspace) for d in folders[:limit])
+
+
+def make_room(workspace, needed_bytes, free_bytes=None) -> list[str]:
+    removed = []
     try:
         needed = int(needed_bytes)
-        base = Path(scratch) / KEEP_DIR
-        if needed <= 0 or not base.is_dir():
-            return []
-        if free_bytes is None:
-            free_bytes = lambda p: shutil.disk_usage(p).free
-        folders = sorted((d for d in base.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime)
-    except (OSError, TypeError, ValueError):
-        return []
-    removed = []
-    for old in folders:
-        try:
-            if free_bytes(str(scratch)) >= needed:
+        free_bytes = free_bytes or (lambda path: shutil.disk_usage(path).free)
+        for old in _kept(workspace):
+            if needed <= 0 or free_bytes(str(workspace.area)) >= needed:
                 break
-        except Exception:
-            break
-        shutil.rmtree(old, ignore_errors=True)
-        if not old.exists():
-            removed.append(str(old))
+            if discard_kept(old, workspace):
+                removed.append(str(old))
+    except (OSError, ValueError, TypeError):
+        pass
     return removed
-
-
-def discard_kept(kept_dir) -> bool:
-    """Delete ONE kept release. Refuses anything that is not a direct child of
-    a ``_echecs`` folder, so a wrong path can never delete user data."""
-    if not kept_dir:
-        return False
-    try:
-        path = Path(kept_dir)
-        if path.parent.name != KEEP_DIR or not path.is_dir():
-            return False
-        shutil.rmtree(path, ignore_errors=True)
-        return not path.exists()
-    except OSError:
-        return False
