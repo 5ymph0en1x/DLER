@@ -33,6 +33,17 @@ static bool tables_initialized = false;
 // Runtime AVX2 detection
 static bool has_avx2 = false;
 
+// Instruction set this file was built for. The loader (core/turbo_yenc.py)
+// finds this tag in the FILE before importing the module: built with
+// /arch:AVX2, the compiler may emit AVX2 instructions anywhere, so the module
+// cannot be asked on a processor that lacks them.
+#ifdef __AVX2__
+#define YENC_ISA "avx2"
+#else
+#define YENC_ISA "scalar"
+#endif
+static const char YENC_ISA_TAG[] = "YENC_TURBO_ISA=" YENC_ISA;
+
 // =============================================================================
 // CPU Feature Detection
 // =============================================================================
@@ -46,11 +57,15 @@ static void detect_avx2() { has_avx2 = false; }
 static void detect_avx2() {
     int cpuInfo[4];
     __cpuid(cpuInfo, 0);
-    int nIds = cpuInfo[0];
-    if (nIds >= 7) {
-        __cpuidex(cpuInfo, 7, 0);
-        has_avx2 = (cpuInfo[1] & (1 << 5)) != 0;  // AVX2 bit in EBX
-    }
+    if (cpuInfo[0] < 7) return;
+    // The processor having AVX2 is not enough: the OS must save the YMM
+    // registers (OSXSAVE + AVX in CPUID.1:ECX, XMM and YMM state in XCR0).
+    __cpuid(cpuInfo, 1);
+    const int os_avx = (1 << 27) | (1 << 28);
+    if ((cpuInfo[2] & os_avx) != os_avx) return;
+    if ((_xgetbv(0) & 6) != 6) return;
+    __cpuidex(cpuInfo, 7, 0);
+    has_avx2 = (cpuInfo[1] & (1 << 5)) != 0;  // AVX2 bit in EBX
 }
 #else
 static void detect_avx2() {
@@ -684,61 +699,15 @@ static PyObject* py_find_terminator(PyObject* self, PyObject* args) {
 }
 
 // =============================================================================
-// Python Interface: decode_batch()
-// =============================================================================
-static PyObject* py_decode_batch(PyObject* self, PyObject* args) {
-    PyObject* segments_list;
-
-    if (!PyArg_ParseTuple(args, "O!", &PyList_Type, &segments_list)) {
-        return NULL;
-    }
-
-    Py_ssize_t count = PyList_Size(segments_list);
-    PyObject* results = PyList_New(count);
-    if (!results) return NULL;
-
-    for (Py_ssize_t idx = 0; idx < count; idx++) {
-        PyObject* item = PyList_GetItem(segments_list, idx);
-
-        if (!PyBytes_Check(item)) {
-            Py_INCREF(Py_None);
-            PyList_SetItem(results, idx, Py_None);
-            continue;
-        }
-
-        const uint8_t* src = (const uint8_t*)PyBytes_AsString(item);
-        Py_ssize_t src_len = PyBytes_Size(item);
-
-        // In-place decode into the per-item result bytes (no malloc / no copy).
-        PyObject* decoded = PyBytes_FromStringAndSize(NULL, src_len);
-        if (!decoded) {
-            Py_DECREF(results);
-            return NULL;
-        }
-        uint8_t* output = (uint8_t*)PyBytes_AS_STRING(decoded);
-
-        Py_ssize_t out_len = 0;
-
-        Py_BEGIN_ALLOW_THREADS
-        out_len = decode_yenc(src, src_len, output);
-        Py_END_ALLOW_THREADS
-
-        if (_PyBytes_Resize(&decoded, out_len) != 0) {
-            Py_DECREF(results);
-            return NULL;
-        }
-
-        PyList_SetItem(results, idx, decoded);
-    }
-
-    return results;
-}
-
-// =============================================================================
-// Python Interface: has_avx2()
+// Python Interface: has_avx2(), isa()
 // =============================================================================
 static PyObject* py_has_avx2(PyObject* self, PyObject* args) {
     return PyBool_FromLong(has_avx2 ? 1 : 0);
+}
+
+static PyObject* py_isa(PyObject* self, PyObject* args) {
+    // The part of YENC_ISA_TAG after "YENC_TURBO_ISA=" (keeps the tag in the file).
+    return PyUnicode_FromString(YENC_ISA_TAG + 15);
 }
 
 // =============================================================================
@@ -755,10 +724,10 @@ static PyMethodDef YencTurboMethods[] = {
     {"find_terminator", py_find_terminator, METH_VARARGS,
      "find_terminator(buf, start, end) -> int: index of the NNTP end-of-article "
      "marker CRLF.CRLF in buf[start:end], or -1."},
-    {"decode_batch", py_decode_batch, METH_VARARGS,
-     "Decode multiple yEnc segments with AVX2 SIMD. Returns list of decoded bytes."},
     {"has_avx2", py_has_avx2, METH_NOARGS,
      "Check if AVX2 SIMD is available on this CPU."},
+    {"isa", py_isa, METH_NOARGS,
+     "isa() -> str: instruction set this module was built for, 'avx2' or 'scalar'."},
     {NULL, NULL, 0, NULL}
 };
 
@@ -769,8 +738,8 @@ static struct PyModuleDef yenc_turbo_module = {
     "Functions:\n"
     "  decode(data) -> bytes: Decode yEnc data\n"
     "  decode_with_crc(data) -> (bytes, crc32): Decode with CRC verification\n"
-    "  decode_batch(list) -> list: Batch decode multiple segments\n"
-    "  has_avx2() -> bool: Check for AVX2 support\n",
+    "  has_avx2() -> bool: Check for AVX2 support\n"
+    "  isa() -> str: Instruction set of this build\n",
     -1,
     YencTurboMethods
 };

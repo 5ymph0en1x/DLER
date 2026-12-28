@@ -107,6 +107,35 @@ def chunk_for_budget(budget: int) -> int:
     return 4 * MIB
 
 
+ARTICLE_BYTES = 768 * 1024      # a typical article: sizes the hand-off queues
+QUEUE_FLOOR = 64                # articles a bounded queue always keeps
+
+
+def queue_caps(raw: int, write: int, avail: int = -1) -> tuple:
+    """Bounds of the raw and write queues, in articles, limited by RAM.
+
+    The queues are counted in articles, so the bytes they hold follow the
+    configuration and not the machine: 16000 + 8000 articles are about 18 GiB
+    once the disk falls behind, next to the spool budget. Together they may
+    hold a quarter of the RAM that is free now (the spool's own rule); above
+    that both shrink in proportion. 0 (unbounded) is left as it is."""
+    raw, write = max(0, int(raw or 0)), max(0, int(write or 0))
+    if avail < 0:
+        avail = available_ram()
+    budget = (avail // 4 if avail > 0 else 2 * 1024 * MIB) // ARTICLE_BYTES
+    wanted = raw + write
+    if wanted <= budget:
+        return raw, write
+
+    def cut(n: int) -> int:
+        return n if n <= QUEUE_FLOOR else max(QUEUE_FLOOR, n * budget // wanted)
+
+    capped = cut(raw), cut(write)
+    logger.info("[QUEUES] limited by free RAM (%.1f GiB): raw %d -> %d, write %d -> %d",
+                avail / (1024 * MIB), raw, capped[0], write, capped[1])
+    return capped
+
+
 class _Chunk:
     __slots__ = ("mm", "cobj", "addr", "ranges")
 

@@ -1131,7 +1131,9 @@ class DLERApp:
                              nzb_path=str(nzb_path),
                              scratch_disk=disk_of(self._config.download.work_dir),
                              dest_disk=disk_of(self._config.postprocess.extract_dir))
-            self._feed.queue_caps(self._config.turbo.raw_queue_size, self._config.turbo.write_queue_size)
+            from ..core.ram_spool import queue_caps
+            self._feed.queue_caps(*queue_caps(self._config.turbo.raw_queue_size,
+                                              self._config.turbo.write_queue_size))
             self._dest_rate_hint = self._history.average_dest_rate(self._config.postprocess.extract_dir)
         except Exception as e:
             logger.debug(f"[VIEW] feed not started: {e}")

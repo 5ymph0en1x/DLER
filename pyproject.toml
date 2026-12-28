@@ -1,6 +1,6 @@
 [project]
 name = "dler"
-version = "3.0.1"
+version = "3.0.2"
 description = "Windows NZB downloader with a Tk interface and a free-threaded NNTP engine"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
@@ -8,10 +8,7 @@ license = "MIT"
 keywords = ["nzb", "usenet", "downloader", "nntp", "windows"]
 authors = [{ name = "DLER contributors" }]
 dependencies = [
-    "diskcache==5.6.3",
-    "numpy==2.5.0",
     "pillow==12.2.0",
-    "pycryptodomex==3.23.0",
     "pystray==0.19.5",
     "six==1.17.0",
     "tkinterdnd2==0.5.0",

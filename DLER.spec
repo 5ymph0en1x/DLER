@@ -29,10 +29,6 @@ hiddenimports = [
     'PIL',
     'PIL.Image',
     'PIL.ImageTk',
-    'numpy',
-    'numpy._core',
-    'numpy._core._methods',
-    'numpy._core._multiarray_umath',
 ] + src_hiddenimports + dnd_hiddenimports + pystray_hiddenimports
 
 excludes = [
@@ -42,6 +38,11 @@ excludes = [
     'cupy', 'cupy_backends', 'cupyx', 'fastrlock',
     # Keep extensions that would re-enable the GIL out of the worker.
     'psutil', 'orjson', 'lxml',
+    # The native decoder is always in this build (checked above and at start-up):
+    # the NumPy fallback of core/turbo_yenc.py can never run here.
+    'numpy',
+    # Pillow's AVIF codec: the interface only reads its own PNG and ICO.
+    'PIL._avif', 'PIL.AvifImagePlugin',
 ]
 
 a = Analysis(

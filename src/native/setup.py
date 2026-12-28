@@ -14,7 +14,7 @@ decoder = Extension("yenc_turbo", sources=["yenc_turbo.cpp"],
                     extra_compile_args=["/O2", "/arch:AVX2"], language="c++")
 sources = [Path("yenc_turbo.cpp"), Path(__file__)]
 before = [hashlib.sha256(f.read_bytes()).hexdigest() for f in sources]
-setup(name="yenc_turbo", version="3.0.1", ext_modules=[decoder])
+setup(name="yenc_turbo", version="3.0.2", ext_modules=[decoder])
 
 if all(arg in sys.argv for arg in ("build_ext", "--inplace", "--force")):
     pyd = Path("yenc_turbo.cp314t-win_amd64.pyd")

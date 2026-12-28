@@ -79,15 +79,6 @@ class DownloadConfig:
 
 
 @dataclass
-class CacheSettings:
-    """Cache configuration."""
-    enabled: bool = True
-    max_size_gb: float = 10.0
-    segment_ttl_hours: int = 24
-    memory_cache_mb: int = 512
-
-
-@dataclass
 class UIConfig:
     """UI settings."""
     dark_mode: bool = True
@@ -113,10 +104,12 @@ class TurboConfig:
     writer_threads: int = 8
     pipeline_depth: int = 48   # in-flight BODY requests per connection (deep = fills the BDP on a fat link)
     write_through: bool = True  # direct write compatibility
-    # Queue sizes for buffering (larger = more RAM but smoother download)
+    # Queue sizes for buffering, in articles (larger = more RAM but smoother
+    # download). Upper bounds: the engine cuts both when together they would
+    # hold more than a quarter of the free RAM (core/ram_spool.queue_caps).
     raw_queue_size: int = 16000    # ~12 GB buffer (16000 × 750KB)
     write_queue_size: int = 8000   # ~6 GB buffer (8000 × 750KB)
-    min_connections: int = 100            # dynamic pool floor
+    min_connections: int = 100            # dynamic pool floor; the engine never goes above server.connections
     max_pipeline_depth: int = 200       # AIMD ceiling
     use_adaptive_pipeline: bool = True  # throughput-AIMD depth
     use_multiprocess: bool = False       # shard files across processes (disk mode; escapes the GIL)
@@ -201,7 +194,6 @@ class Config:
     """Main configuration container."""
     server: ServerConfig = field(default_factory=ServerConfig)
     download: DownloadConfig = field(default_factory=DownloadConfig)
-    cache: CacheSettings = field(default_factory=CacheSettings)
     ui: UIConfig = field(default_factory=UIConfig)
     turbo: TurboConfig = field(default_factory=TurboConfig)
     postprocess: PostProcessConfig = field(default_factory=PostProcessConfig)
@@ -223,7 +215,6 @@ class Config:
         return cls(
             server=ServerConfig(**_only_known(ServerConfig, data.get("server"))),
             download=DownloadConfig(**_only_known(DownloadConfig, download)),
-            cache=CacheSettings(**_only_known(CacheSettings, data.get("cache"))),
             ui=UIConfig(**_only_known(UIConfig, data.get("ui"))),
             turbo=TurboConfig(**_only_known(TurboConfig, data.get("turbo"))),
             postprocess=PostProcessConfig(**_only_known(PostProcessConfig, data.get("postprocess"))),
@@ -242,9 +233,6 @@ class Config:
 
         if self.server.connections < 1 or self.server.connections > 200:
             errors.append("Connections must be between 1 and 200")
-
-        if self.cache.max_size_gb < 0.1:
-            errors.append("Cache size must be at least 0.1 GB")
 
         if self.download.max_retries < 0:
             errors.append("Max retries must be at least 0")
@@ -303,7 +291,6 @@ _ENV = {
     "DLER_PASS": ("server", "password", str),
     "DLER_CONNECTIONS": ("server", "connections", int),
     "DLER_OUTPUT": ("download", "work_dir", str),
-    "DLER_CACHE_SIZE": ("cache", "max_size_gb", float),
 }
 
 
@@ -322,7 +309,7 @@ def _read_file(path: Path):
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or not data:
         raise ValueError("Invalid configuration object")
-    for key in ("server", "download", "cache", "ui", "turbo", "postprocess",
+    for key in ("server", "download", "ui", "turbo", "postprocess",
                 "watchfolder", "post_script", "ingest_api"):
         if key in data and not isinstance(data[key], dict):
             raise ValueError("Invalid configuration section")
@@ -444,5 +431,4 @@ def get_default_config() -> Config:
 
 def ensure_directories(config: Config) -> None:
     # Validate and initialize download paths only when starting a job.
-    for child in ("cache", "logs"):
-        (CONFIG_DIR / child).mkdir(parents=True, exist_ok=True)
+    (CONFIG_DIR / "logs").mkdir(parents=True, exist_ok=True)

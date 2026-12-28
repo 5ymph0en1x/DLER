@@ -23,6 +23,30 @@ else:
         sys.path.insert(0, str(SCRIPT_DIR))
 
 
+def log_handler(log_dir: Path):
+    """The application log: dler.log, 5 MiB at most, three older generations
+    kept. Only this process writes to it (single instance; the workers have no
+    log file), so the rotation's rename never meets another open handle."""
+    import logging.handlers
+
+    handler = logging.handlers.RotatingFileHandler(
+        Path(log_dir) / "dler.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding='utf-8')
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    )
+    return handler
+
+
+def check_decoder() -> None:
+    """Without a decoder every article would fail one by one: stop at start-up
+    with the reason instead (a processor without AVX2 for an AVX2 build, a
+    damaged install)."""
+    from src.core import turbo_yenc
+
+    if not (turbo_yenc.NATIVE_AVAILABLE or turbo_yenc.HAS_NUMPY):
+        raise RuntimeError(turbo_yenc.NATIVE_ERROR or "The yEnc decoder is missing from this build.")
+
+
 def setup_logging() -> None:
     """Configure logging for the application."""
     import logging
@@ -31,14 +55,7 @@ def setup_logging() -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        file_handler = logging.FileHandler(
-            log_dir / "dler.log",
-            encoding='utf-8',
-            mode='a'
-        )
-        file_handler.setFormatter(
-            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-        )
+        file_handler = log_handler(log_dir)
 
         logging.basicConfig(
             level=logging.INFO,
@@ -77,6 +94,8 @@ def _run(instance, version: str) -> int:
     start_minimized = '--minimized' in sys.argv
 
     try:
+        check_decoder()
+
         # Ensure config directories exist
         from src.utils.config import load_config, ensure_directories
         config = load_config()

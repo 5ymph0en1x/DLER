@@ -1,11 +1,11 @@
-# Build DLER v3.0.1
+# Build DLER v3.0.2
 
 DLER targets Windows x64 with AVX2 and free-threaded CPython 3.14t. The standalone `DLER.exe` includes the interpreter, decoder and archive tools.
 
 ## Prerequisites for building from source
 
 - [uv](https://docs.astral.sh/uv/) on your PATH
-- Microsoft Visual Studio or Build Tools with **Desktop development with C++**, the x64 compiler and a Windows SDK. Every build uses MSVC to compile the native decoder. The first dependency installation may also compile `pycryptodomex` locally.
+- Microsoft Visual Studio or Build Tools with **Desktop development with C++**, the x64 compiler and a Windows SDK. Every build uses MSVC to compile the native decoder.
 
 ## Build and run
 

@@ -1,12 +1,11 @@
 # src/core/unbuffered_writer.py
-"""Windows unbuffered sequential file writer (FILE_FLAG_NO_BUFFERING).
+"""Windows unbuffered sequential file writing (FILE_FLAG_NO_BUFFERING).
 
-Buffered writes to a slow HDD RAID0 crater (~120 MB/s) because the OS cache
-manager drains dirty pages non-sequentially. Unbuffered large-sequential writes
-hit ~295 MB/s. NO_BUFFERING requires every WriteFile length AND the file offset
-to be a multiple of the volume sector size, except the final write may be short
-if we then set the end-of-file. We accumulate into sector-aligned 64 MB blocks
-and handle the final unaligned tail by re-opening the file buffered.
+Buffered writes to a slow disk array crater because the OS cache manager
+drains dirty pages non-sequentially; large unbuffered sequential writes do
+not. NO_BUFFERING requires every WriteFile length AND the file offset to be a
+multiple of the volume sector size, so OverlappedWriter fills sector-aligned
+blocks and writes the final unaligned tail through a buffered handle.
 """
 from __future__ import annotations
 import ctypes
@@ -29,92 +28,6 @@ _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 # would never fire in a 64-bit process. Pin the return/arg types.
 _kernel32.CreateFileW.restype = wintypes.HANDLE
 _kernel32.WriteFile.restype = wintypes.BOOL
-
-
-class UnbufferedWriter:
-    def __init__(self, path, sector: int = 4096, block: int = 64 * 1024 * 1024,
-                 write_through: bool = True):
-        self.path = str(path)
-        self.sector = sector
-        self.block = block
-        self.write_through = write_through
-        self.bytes_written = 0
-        self.buffered_fallback = False
-        self._buf = bytearray()
-        self._handle = None
-        self._bf = None  # buffered fallback file object
-        self._open()
-
-    def _open(self) -> None:
-        flags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN
-        if self.write_through:
-            # WRITE_THROUGH forces a platter commit per write — durable but can
-            # throttle sequential HDD throughput. Off = let the disk cache/reorder.
-            flags |= FILE_FLAG_WRITE_THROUGH
-        h = _kernel32.CreateFileW(
-            self.path, GENERIC_WRITE, 0, None, CREATE_ALWAYS, flags, None)
-        # CreateFileW failure is INVALID_HANDLE_VALUE (0xFFFFFFFFFFFFFFFF). Accept
-        # both the unsigned 64-bit form and the signed -1 form so the fallback
-        # fires regardless of how ctypes surfaces the value.
-        if not h or h == INVALID_HANDLE_VALUE or h == -1:
-            self.buffered_fallback = True
-            self._bf = open(self.path, "wb", buffering=1024 * 1024)
-        else:
-            self._handle = wintypes.HANDLE(h)
-
-    def write(self, data: bytes) -> None:
-        if not data:
-            return
-        if self.buffered_fallback:
-            self._bf.write(data)
-            self.bytes_written += len(data)
-            return
-        self._buf += data
-        # flush all whole sector-aligned blocks
-        flushable = (len(self._buf) // self.sector) * self.sector
-        # cap each WriteFile at `block` for large sequential I/O
-        off = 0
-        while flushable - off >= self.block:
-            self._write_aligned(bytes(self._buf[off:off + self.block]))
-            off += self.block
-        if off < flushable:
-            self._write_aligned(bytes(self._buf[off:flushable]))
-            off = flushable
-        del self._buf[:off]
-
-    def _write_aligned(self, chunk: bytes) -> None:
-        written = wintypes.DWORD(0)
-        ok = _kernel32.WriteFile(self._handle, chunk, len(chunk),
-                                 ctypes.byref(written), None)
-        if not ok or written.value != len(chunk):
-            raise OSError(ctypes.get_last_error(),
-                          f"WriteFile failed at offset {self.bytes_written}")
-        self.bytes_written += written.value
-
-    def close(self) -> None:
-        if self.buffered_fallback:
-            if self._bf:
-                self._bf.close(); self._bf = None
-            return
-        if self._handle is None:
-            return
-        tail = bytes(self._buf)
-        self._buf.clear()
-        _kernel32.CloseHandle(self._handle)
-        self._handle = None
-        if tail:
-            # NO_BUFFERING cannot write the sub-sector tail; append it buffered.
-            with open(self.path, "r+b") as f:
-                f.seek(self.bytes_written)
-                f.write(tail)
-            self.bytes_written += len(tail)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-        return False
 
 
 FILE_BEGIN = 0
@@ -208,7 +121,7 @@ class OverlappedWriter:
       ``bytearray``, no re-copy per block.
 
     (151 MB/s -> 224 MB/s on the same disk versus the read_bytes / slice /
-    ``UnbufferedWriter`` chain.)
+    synchronous write chain.)
 
     Single producer. ``write`` / ``write_from_address`` / ``fill_from`` block
     when the disk is ``depth`` blocks behind (back-pressure, bounded RAM:
@@ -525,29 +438,6 @@ class OverlappedWriter:
         else:
             self.abort()
         return False
-
-
-def unbuffered_copy(src, dst, chunk: int = 64*1024*1024,
-                    write_through: bool = True) -> int:
-    """Copy src→dst using the unbuffered sequential writer (~295 MB/s to a slow
-    HDD vs ~120 buffered). Returns bytes copied. Creates dst's parent dir.
-
-    Single-threaded: reads a block from src, then writes it — the dest write
-    stalls during each source read.  For a fast source + slow HDD dest, prefer
-    overlapped_copy(), which hides the read behind the write.
-    """
-    from pathlib import Path
-    src = Path(src); dst = Path(dst)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    total = 0
-    with open(src, "rb", buffering=chunk) as rf, \
-            UnbufferedWriter(dst, write_through=write_through) as w:
-        while True:
-            b = rf.read(chunk)
-            if not b:
-                break
-            w.write(b); total += len(b)
-    return total
 
 
 def overlapped_copy(src, dst, chunk: int = 64*1024*1024, depth: int = 3,

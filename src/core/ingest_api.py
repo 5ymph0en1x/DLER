@@ -70,8 +70,7 @@ class _IngestContext:
         self.version = version
         self._lock = threading.Lock()
         self.spool_lock = threading.Lock()
-        self._seen: dict[str, str] = {}   # dedup_key -> job_id
-        self._order: list[str] = []       # FIFO des clés pour borner le cache
+        self._seen: dict[str, str] = {}   # dedup_key -> job_id, la plus ancienne en tête
         self.accepted = 0
         self.duplicates = 0
 
@@ -84,21 +83,15 @@ class _IngestContext:
                 self.duplicates += 1
                 return existing
             self._seen[dedup_key] = job_id
-            self._order.append(dedup_key)
             self.accepted += 1
-            while len(self._order) > _DEDUP_MAX:
-                old = self._order.pop(0)
-                self._seen.pop(old, None)
+            while len(self._seen) > _DEDUP_MAX:
+                del self._seen[next(iter(self._seen))]
             return None
 
     def release_reservation(self, dedup_key: str) -> None:
         """Annule une réservation (ex. spool échoué) pour qu'un retry repasse."""
         with self._lock:
             if self._seen.pop(dedup_key, None) is not None:
-                try:
-                    self._order.remove(dedup_key)
-                except ValueError:
-                    pass
                 self.accepted -= 1
 
 

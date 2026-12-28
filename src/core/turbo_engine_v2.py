@@ -548,6 +548,8 @@ class TurboEngineV2:
         self._first_bytes_prefix: Dict[int, int] = {}   # file_idx -> contiguous bytes from 0
         self._first_bytes_pending: Dict[int, Dict[int, int]] = {}  # file_idx -> {pos: end}
         self._first_bytes_lock = threading.Lock()
+        # As configured; the sizes in effect follow free RAM (see _size_queues).
+        self._queue_config = (raw_queue_size, write_queue_size)
         self.raw_queue_size = raw_queue_size
         self.write_queue_size = write_queue_size
         self.incremental_verify = incremental_verify
@@ -641,8 +643,9 @@ class TurboEngineV2:
         # Buffer size determines how much data can be downloaded before backpressure kicks in
         # Each segment ~750KB, so 16000 segments = ~12GB buffer
         # This allows full-speed download even if disk is slower than network
-        self._raw_queue = _Pipe(maxsize=self.raw_queue_size)       # (NZBSegment, raw article)
-        self._write_queue = _Pipe(maxsize=self.write_queue_size)   # DecodedSegment
+        self._raw_queue = _Pipe()       # (NZBSegment, raw article)
+        self._write_queue = _Pipe()     # DecodedSegment
+        self._size_queues()
 
         # File handles with mmap for fast writes
         # Dict[file_index] -> [fd, mmap, size, write_count]
@@ -987,6 +990,7 @@ class TurboEngineV2:
         self._running_event.set()
 
         try:
+            self._size_queues()
             self._open_spool()
             # Prepare output files with memory mapping
             # Also initialize progress tracking for progressive finalization
@@ -1281,6 +1285,14 @@ class TurboEngineV2:
             for _ in leftover:
                 self._finalize_q.put(None)
             self._close_spool()
+
+    def _size_queues(self) -> None:
+        """Bound the two hand-off queues for the RAM that is free now: the
+        configured article counts, cut when they would hold too much of it."""
+        from .ram_spool import queue_caps
+        self.raw_queue_size, self.write_queue_size = queue_caps(*self._queue_config)
+        self._raw_queue.maxsize = self.raw_queue_size
+        self._write_queue.maxsize = self.write_queue_size
 
     # ------------------------------------------------------------------
     # RAM spool lifecycle

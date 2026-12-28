@@ -10,20 +10,56 @@ np = None
 
 # Try native C++ module first (fastest)
 NATIVE_AVAILABLE = False
+NATIVE_ERROR = ""       # why the native decoder is not in use ("" when it is)
 _native = None
+_ISA_TAG = b"YENC_TURBO_ISA="
+
+
+def native_isa(native_dir) -> str:
+    """Instruction set the decoder in ``native_dir`` was built for ("avx2" or
+    "scalar"), "" when unknown. Read from the file, never asked of the module:
+    an AVX2 build may execute AVX2 instructions as soon as it is loaded."""
+    import importlib.machinery
+    try:
+        spec = importlib.machinery.PathFinder.find_spec("yenc_turbo", [str(native_dir)])
+        if spec is None or not spec.origin:
+            return ""
+        with open(spec.origin, "rb") as f:
+            data = f.read()
+    except (OSError, ValueError, ImportError):
+        return ""
+    at = data.find(_ISA_TAG)
+    if at < 0:
+        return ""
+    return data[at + len(_ISA_TAG):data.find(b"\0", at)].decode("ascii", "replace")
+
+
+def _cpu_has_avx2() -> bool:
+    """AVX2 supported by the processor AND enabled by Windows."""
+    try:
+        import ctypes
+        return bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))  # PF_AVX2_INSTRUCTIONS_AVAILABLE
+    except (AttributeError, OSError):
+        return True     # not Windows: the import itself decides
+
 
 def _try_load_native():
     """Load the Windows decoder shipped alongside this package."""
-    global NATIVE_AVAILABLE, _native
+    global NATIVE_AVAILABLE, NATIVE_ERROR, _native
     from pathlib import Path
     import sys
 
     native_dir = str(Path(__file__).resolve().parents[1] / "native")
     if native_dir not in sys.path:
         sys.path.insert(0, native_dir)
+    if native_isa(native_dir) == "avx2" and not _cpu_has_avx2():
+        NATIVE_ERROR = ("This build of DLER needs a processor with AVX2, enabled by Windows. "
+                        "Use the build made for processors without AVX2.")
+        return False
     try:
         import yenc_turbo as native_mod
-    except ImportError:
+    except ImportError as exc:
+        NATIVE_ERROR = f"The native yEnc decoder could not be loaded ({exc})."
         return False
     _native = native_mod
     NATIVE_AVAILABLE = True

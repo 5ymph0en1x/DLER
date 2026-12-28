@@ -1,7 +1,7 @@
 """StreamingDemuxer — Tasks 4–5 of flux-tendu streaming extraction Plan 1.
 
 Accepts RAR volumes in any order, writes ALL inner files (one or more) to
-their own output files via UnbufferedWriter, and CRC-verifies each file when
+their own output files via OverlappedWriter, and CRC-verifies each file when
 its full unpacked_size bytes have been written.
 
 Safety guarantees (the whole point of this module):

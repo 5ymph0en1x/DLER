@@ -91,6 +91,17 @@ def _ram_budget_mb(options):
     return default_budget() // 1048576
 
 
+def cap_queues(options: Optional[dict]) -> dict:
+    """``options`` with the machine-wide queue bounds limited by free RAM (see
+    ram_spool.queue_caps), before they are shared between the workers."""
+    from .ram_spool import queue_caps
+    kw = dict(options or {})
+    sizes = [default if kw.get(key) is None else kw[key]
+             for key, default in (("raw_queue_size", 16000), ("write_queue_size", 8000))]
+    kw["raw_queue_size"], kw["write_queue_size"] = queue_caps(*sizes)
+    return kw
+
+
 def _worker_count(requested: int, total: int, options: dict) -> int:
     """Never start an empty process or multiply a small global budget."""
     caps = [requested if requested > 0 else _auto_process_count(), total]
@@ -757,7 +768,7 @@ def download_multiprocess(
     src_dir = _src_dir()
 
     total_conns = max(1, int(getattr(server_config, "connections", 1)))
-    turbo_kwargs = dict(turbo_kwargs or {})
+    turbo_kwargs = cap_queues(turbo_kwargs)
     if turbo_kwargs.get("ram_spool", True):
         turbo_kwargs["ram_buffer_mb"] = _ram_budget_mb(turbo_kwargs)
     wanted = _worker_count(num_processes or 0, total_conns, turbo_kwargs)

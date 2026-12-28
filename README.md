@@ -2,7 +2,7 @@
     <img src="assets/matrix-banner.svg" alt="DLER Matrix Banner" width="100%">
 </div>
 
-# DLER v3.0.1
+# DLER v3.0.2
 
 DLER is a Windows desktop app that downloads Usenet files from NZBs. Drop an NZB into the window to start. DLER checks the incoming articles, repairs damaged files when recovery data is available, and extracts archives to your destination.
 
@@ -23,13 +23,13 @@ DLER is a Windows desktop app that downloads Usenet files from NZBs. Drop an NZB
 
 ## Upgrading from an earlier version
 
-Close older copies of DLER before starting v3.0.1. Older versions can still empty the working folder. The first launch migrates `download.output_dir` to `download.work_dir` without moving or deleting existing downloads. Use an absolute path on a drive that supports Windows file locking and stable directory identifiers. Avoid junctions and symbolic links in that path.
+Close older copies of DLER before starting v3.0.2. Versions before 3.0.1 can still empty the working folder. The first launch migrates `download.output_dir` to `download.work_dir` without moving or deleting existing downloads. Use an absolute path on a drive that supports Windows file locking and stable directory identifiers. Avoid junctions and symbolic links in that path.
 
 - **With post-processing on**, completed files go to the configured destination. If you keep the original archives, look for them under `Completed` in the working folder.
 - **With post-processing off**, each finished NZB gets its own folder under `<work_dir>\Completed`. A repeated name gets a suffix so the previous files stay intact.
 - **Temporary files** live in `<work_dir>\.dler-workspace`. DLER creates this folder and its `.dler-work` marker. It refuses to adopt an existing unmarked folder. If that happens, choose another working folder. There is no startup purge. After an interruption, check the per-job `data` folders for unfinished files. DLER can reclaim marked failed downloads under `_echecs` when space runs low.
 
-DLER stores settings in `%USERPROFILE%\.dler\config.json`, keeps the previous valid settings in `config.json.bak` and writes logs under `%USERPROFILE%\.dler\logs`. If the main JSON file is damaged, DLER tries the backup. If neither copy can be read, keep both files for recovery.
+DLER stores settings in `%USERPROFILE%\.dler\config.json`, keeps the previous valid settings in `config.json.bak` and writes logs under `%USERPROFILE%\.dler\logs`. `dler.log` rotates at 5 MiB and DLER keeps the three previous files. If the main JSON file is damaged, DLER tries the backup. If neither copy can be read, keep both files for recovery.
 
 Windows DPAPI protects the NNTP username, password and local API token in both files. Use the same Windows account when upgrading. Enter credentials through Settings. Keep the files private, as other settings and paths remain readable. Environment overrides such as `DLER_PASS` and `DLER_OUTPUT` apply to the current process only.
 
@@ -40,6 +40,17 @@ Windows DPAPI protects the NNTP username, password and local API token in both f
 For eligible RAR and split 7z sets, DLER starts extracting while later volumes are still downloading. Other releases can move to the destination as files become ready. If a required volume is damaged, DLER stops early extraction, keeps the input files for repair and retries extraction after a successful repair. Check the history and log for details if recovery is impossible.
 
 ## What's new
+
+### v3.0.2
+
+| Change | Effect |
+| --- | --- |
+| Article queues | The queues between the network, the decoder and the writers are limited to a quarter of free memory, measured at the start of each download. The configured sizes are upper limits. |
+| AVX2 check | The decoder carries the name of its instruction set. DLER does not load it when the processor or Windows lacks AVX2 and stops at start-up with the reason. |
+| Log file | `dler.log` rotates at 5 MiB and keeps three previous files. |
+| Executable size | NumPy and Pillow's AVIF codec are no longer bundled and the logo is 512 pixels wide. The executable shrinks from 39 MB to 20 MB. |
+| Dependencies | `diskcache`, `numpy` and `pycryptodomex` are no longer installed. |
+| Removed code | The unused batch decoding entry point, `UnbufferedWriter`, the old speed graph widget and the cache settings are removed. An old `cache` section in `config.json` is ignored. |
 
 ### v3.0.1
 
@@ -102,9 +113,9 @@ For advanced tuning, close DLER and edit the existing `turbo` section of `config
 ```
 
 - **Processes** — `use_multiprocess` defaults to `false`. With workers enabled, `num_processes: 0` selects one worker in DLER. File count and available resources can lower a manual request.
-- **Threads and queues** — Positive limits are shared across workers. Automatic decoding uses up to 24 logical CPUs in worker mode. An explicit queue size of zero removes that queue's limit.
+- **Threads and queues** — Positive limits are shared across workers. Automatic decoding uses up to 24 logical CPUs in worker mode. Queue sizes are upper limits. DLER lowers both when together they could hold more than a quarter of free memory, and the log then shows a `[QUEUES]` entry. An explicit queue size of zero removes that queue's limit.
 - **Connections** — The minimum is bounded by the active worker count and the provider cap. Pipeline depths apply to each connection.
-- **Memory** — The RAM spool assembles temporary files before writing them to disk. A zero budget automatically targets a quarter of free memory, bounded between 256 MiB and 32 GiB. This budget covers the spool only.
+- **Memory** — The RAM spool assembles temporary files before writing them to disk. A zero budget automatically targets a quarter of free memory, bounded between 256 MiB and 32 GiB. This budget covers the spool only. The article queues have their own limit.
 
 Look for `[MP] effective budgets` in `%USERPROFILE%\.dler\logs\dler.log` to check how settings were divided. `[FLOW]` entries help distinguish connection startup, article transfer and pending disk writes.
 
